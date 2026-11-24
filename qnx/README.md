@@ -8,7 +8,8 @@ Mac (Apple Silicon)
 │    └─ QNX SDP 8.0 in ~/qnx800 (shared with the Mac): q++, mkqnximage
 └─ QEMU (Homebrew) ── runs ──► QNX 8.0 aarch64le target
                                  ├─ safety_monitor
-                                 └─ controller --scenario …
+                                 ├─ controller --scenario …   (fault scenarios)
+                                 └─ qnx_gateway               (live demo)
 ```
 
 Tested with: QNX SDP 8.0 (GCC 12.2, `gcc_ntoaarch64le`), QNX Software Center
@@ -47,8 +48,8 @@ Tested with: QNX SDP 8.0 (GCC 12.2, `gcc_ntoaarch64le`), QNX Software Center
 | Command | What it does |
 |---|---|
 | `make qnx-boot` | Boot QNX in QEMU with the console in this terminal (quit: Ctrl-A, X) |
-| `make qnx-build` | Cross-compile monitor, controller and unit tests for aarch64le |
-| `make qnx-test` | Build, copy to QNX, run the 55 unit/property tests **on QNX** |
+| `make qnx-build` | Cross-compile monitor, controller, gateway and unit tests for aarch64le |
+| `make qnx-test` | Build, copy to QNX, run the 60 unit/property tests **on QNX** |
 | `make qnx-scenarios REPEATS=8` | Run every fault scenario through the real QNX processes (`PROFILE=qemu` by default) |
 | `make qnx-report` | Fetch the last results and build `build/qnx-report.html`: outcome matrix, heartbeat-gap chart, tip path and wake-up lateness histogram (self-contained, opens offline) |
 | `make qnx-live` | **QNX in charge of the live demo**: starts `safety_monitor` and `qnx_gateway` on QNX. Then open http://localhost:8088 (dashboard served by QNX) and run `make mujoco PORT=8088` for the 3D arm |
@@ -99,7 +100,7 @@ stop each cross the Mac-QNX network hop.
 
 ## Results so far (QNX 8.0 aarch64le, QEMU TCG on an M4)
 
-- **All 56 unit and property tests pass on QNX**, identical to the host.
+- **All 60 unit and property tests pass on QNX**, identical to the host.
 - **Every logic rule works end to end over QNX message passing**: speed,
   acceleration, workspace, NaN, sequence, no-go zone, rogue commands, and the
   watchdog catches freezes and crashes.
