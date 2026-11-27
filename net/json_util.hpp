@@ -76,12 +76,14 @@ inline std::string envelope_json(const Envelope& env, std::uint64_t period_ns,
                   "\"max_step\":%.4f,\"max_step_change\":%.4f,"
                   "\"timeout_ms\":%.3f,\"period_ms\":%.3f,\"max_force\":%.3f,"
                   "\"attention_limit_ms\":%.0f,\"attention_timeout_ms\":%.0f,"
+                  "\"attention_required\":%s,"
                   "\"zones\":[",
                   source, env.min_x, env.max_x, env.min_y, env.max_y,
                   env.max_step, env.max_step_change,
                   env.watchdog_timeout_ns / 1e6, period_ns / 1e6,
                   env.max_contact_force_n, env.attention_limit_ns / 1e6,
-                  env.attention_report_timeout_ns / 1e6);
+                  env.attention_report_timeout_ns / 1e6,
+                  env.attention_required ? "true" : "false");
     return std::string(buf) + zones + "]}";
 }
 

@@ -51,6 +51,10 @@ struct Envelope {
     // (The planner already holds the arm as soon as the operator looks
     // away; this limit latches a stop if they do not come back.)
     std::uint64_t attention_limit_ns = 3000ULL * 1000 * 1000;
+    // Set by the monitor's configuration (--require-attention), never by a
+    // message: attention monitoring cannot be switched off, and the arm may
+    // not move at all until the attention sensor has reported once.
+    bool attention_required = false;
     std::array<NoGoZone, kMaxZones> zones{};
     std::size_t zone_count = 0;
 };
@@ -154,6 +158,10 @@ public:
     // inattentive for longer than attention_limit_ns, otherwise the core
     // latches a stop. Inattention alone does not stop the arm at once: the
     // planner holds it still, and the stop is the backstop.
+    // With envelope().attention_required, `enabled == false` is ignored
+    // (the planner side cannot switch monitoring off), and any move that
+    // changes the position before the first report latches
+    // AttentionSensorSilent. Zero-length steps (heartbeats) stay allowed.
     void on_attention(bool enabled, bool attentive, std::uint64_t now_ns);
     bool attention_enabled() const { return attention_enabled_; }
     bool operator_attentive() const { return attentive_; }

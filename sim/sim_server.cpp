@@ -99,13 +99,18 @@ struct Sim {
 int main(int argc, char** argv) {
     int port = 8080;
     std::string static_dir = "dashboard";
+    bool require_attention = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             static_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--require-attention") == 0) {
+            require_attention = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--port N] [--dir DASHBOARD_DIR]\n",
+            std::fprintf(stderr,
+                         "Usage: %s [--port N] [--dir DASHBOARD_DIR] "
+                         "[--require-attention]\n",
                          argv[0]);
             return 2;
         }
@@ -129,6 +134,10 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     Sim sim;
+    if (require_attention) {
+        sim.env.attention_required = true;
+        sim.reset(sim.start);
+    }
     std::uint32_t last_cycle = 0;  // Last cycle sent; used in stop reports.
     CpuStress stress;
     constexpr std::uint64_t kStressDurationNs = 60'000'000'000ULL;

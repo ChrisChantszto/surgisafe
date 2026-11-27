@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -40,6 +41,21 @@ MonitorStatus status_of(const SafetyCore& core, std::uint64_t now_ns) {
                          core.armed() ? 1u : 0u, attention,
                          static_cast<std::uint32_t>(
                              core.inattentive_ns(now_ns) / 1000000ULL)};
+}
+
+// Who sent a message: pid and effective uid, from the QNX kernel (the
+// client cannot fake these).
+struct Sender {
+    pid_t pid = -1;
+    uid_t euid = static_cast<uid_t>(-1);
+};
+
+Sender sender_of(const struct _msg_info& info) {
+    Sender s;
+    s.pid = info.pid;
+    struct _client_info ci{};
+    if (ConnectClientInfo(info.scoid, &ci, 0) != -1) s.euid = ci.cred.euid;
+    return s;
 }
 
 std::uint64_t monotonic_now_ns() {
@@ -104,15 +120,32 @@ private:
 int main(int argc, char** argv) {
     // The timing profile sets the heartbeat deadline; the controller must
     // be started with the same profile.
+    //   --require-attention  operator attention (SR-11) is mandatory and
+    //                        cannot be switched off by any message
+    //   --operator-uid N     only processes running as this user may reset
+    //                        a safe stop (default 0, root)
     const TimingProfile* profile = &hardware_profile();
+    bool require_attention = false;
+    uid_t operator_uid = 0;
     for (int i = 1; i < argc; ++i) {
+        bool ok = true;
         if (std::strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             profile = find_timing_profile(argv[++i]);
+            ok = profile != nullptr;
+        } else if (std::strcmp(argv[i], "--require-attention") == 0) {
+            require_attention = true;
+        } else if (std::strcmp(argv[i], "--operator-uid") == 0 && i + 1 < argc) {
+            char* end = nullptr;
+            const long v = std::strtol(argv[++i], &end, 10);
+            ok = end && *end == '\0' && v >= 0;
+            operator_uid = static_cast<uid_t>(v);
         } else {
-            profile = nullptr;
+            ok = false;
         }
-        if (!profile) {
-            std::fprintf(stderr, "Usage: %s [--profile hardware|qemu]\n",
+        if (!ok) {
+            std::fprintf(stderr,
+                         "Usage: %s [--profile hardware|qemu] "
+                         "[--require-attention] [--operator-uid N]\n",
                          argv[0]);
             return 2;
         }
@@ -131,10 +164,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    SafetyCore core(default_envelope(*profile));
-    std::printf("Safety monitor ready (profile %s, deadline %.0f ms); "
+    Envelope envelope = default_envelope(*profile);
+    envelope.attention_required = require_attention;
+    SafetyCore core(envelope);
+    std::printf("Safety monitor ready (profile %s, deadline %.0f ms%s); "
+                "reset only from uid %d and never from the controller; "
                 "awaiting controller\n",
-                profile->name, profile->deadline_ns / 1e6);
+                profile->name, profile->deadline_ns / 1e6,
+                require_attention ? ", operator attention REQUIRED" : "",
+                static_cast<int>(operator_uid));
+    // The process that sends moves (the untrusted controller/gateway).
+    Sender controller;
     std::fflush(stdout);
 
     // Keeps the timer aimed at the earliest active deadline (heartbeat or
@@ -146,7 +186,10 @@ int main(int argc, char** argv) {
         if (!core.timer_should_run()) watchdog.disarm();
     };
     auto report_new_stop = [&](bool was_stopped) {
-        if (!was_stopped && core.stopped()) {
+        if (was_stopped || !core.stopped()) return;
+        if (core.stop_reason() == StopReason::WatchdogTimeout) {
+            std::puts("WATCHDOG TIMEOUT: SAFE_STOP");
+        } else {
             std::printf("%s: SAFE_STOP\n", to_string(core.stop_reason()));
         }
     };
@@ -171,14 +214,8 @@ int main(int argc, char** argv) {
                 // another process cannot stop a healthy controller.
                 const bool was_stopped = core.stopped();
                 core.on_tick(now);
-                if (!was_stopped && core.stopped()) {
-                    if (core.stop_reason() == StopReason::WatchdogTimeout) {
-                        std::puts("WATCHDOG TIMEOUT: SAFE_STOP");
-                    } else {
-                        report_new_stop(false);
-                    }
-                    std::fflush(stdout);
-                }
+                report_new_stop(was_stopped);
+                std::fflush(stdout);
                 rearm();
             } else if (message.pulse.code == _PULSE_CODE_DISCONNECT) {
                 ConnectDetach(message.pulse.scoid);
@@ -213,6 +250,20 @@ int main(int argc, char** argv) {
                                 message.force.newtons);
                 }
             } else if (message.type == kResetRequest) {
+                // Only the operator may clear a safe stop: a process
+                // running as the operator's user that is not the
+                // controller. A compromised controller or gateway can
+                // stop the arm, but never restart it.
+                const Sender from = sender_of(info);
+                if (from.euid != operator_uid || from.pid == controller.pid) {
+                    std::printf("RESET REFUSED from pid %d (uid %d): only "
+                                "the operator console may reset\n",
+                                static_cast<int>(from.pid),
+                                static_cast<int>(from.euid));
+                    std::fflush(stdout);
+                    MsgError(rcvid, EPERM);
+                    continue;
+                }
                 if (was_stopped) {
                     // Operator reset: a fresh core at the current position;
                     // the watchdog re-arms with the next accepted move.
@@ -253,6 +304,16 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (controller.pid != info.pid) {
+            controller = sender_of(info);
+            std::printf("Controller is pid %d (uid %d)%s\n",
+                        static_cast<int>(controller.pid),
+                        static_cast<int>(controller.euid),
+                        controller.euid == operator_uid
+                            ? ": WARNING, it runs as the operator's user, "
+                              "so run the gateway as another user"
+                            : "");
+        }
         const bool was_stopped = core.stopped();
         const MoveRequest& req = message.request;
         const Decision decision =

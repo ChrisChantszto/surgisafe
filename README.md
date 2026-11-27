@@ -21,19 +21,20 @@ Everything below runs on **QNX OS 8.0 (aarch64le) under QEMU**, built with the *
 
 | What | QNX feature | Where in the code | How to see it |
 |---|---|---|---|
-| Safety monitor process, sole owner of the arm position | `name_attach`, `MsgReceive`, `MsgReply` | [`safety_monitor.cpp:115`](safety_monitor.cpp#L115), [`:138`](safety_monitor.cpp#L138) | `make qnx-live` prints `Safety monitor ready (profile qemu, deadline 50 ms)` |
-| Watchdog: stops the arm if no approved move arrives in time | `timer_create` + `SIGEV_PULSE_INIT` pulse, armed with `TIMER_ABSTIME` | [`safety_monitor.cpp:56`](safety_monitor.cpp#L56) (`WatchdogTimer`) | Click **Crash the controller**: QNX prints `WATCHDOG TIMEOUT: SAFE_STOP` |
-| Gateway: the untrusted controller, asks permission for every 10 ms step | `name_open`, `MsgSend` | [`qnx_gateway.cpp:65`](qnx_gateway.cpp#L65) (`MonitorLink`) | Dashboard header: *"decisions by QNX 8.0 safety monitor"*; every stop in the log starts with `SAFE_STOP by QNX safety_monitor` |
+| Safety monitor process, sole owner of the arm position | `name_attach`, `MsgReceive`, `MsgReply` | [`safety_monitor.cpp:154`](safety_monitor.cpp#L154), [`:201`](safety_monitor.cpp#L201) | `make qnx-live` prints `Safety monitor ready (profile qemu, deadline 50 ms)` |
+| Watchdog: stops the arm if no approved move arrives in time | `timer_create` + `SIGEV_PULSE_INIT` pulse, armed with `TIMER_ABSTIME` | [`safety_monitor.cpp:78`](safety_monitor.cpp#L78) (`WatchdogTimer`) | Click **Crash the controller**: QNX prints `WATCHDOG TIMEOUT: SAFE_STOP` |
+| Gateway: the untrusted controller, asks permission for every 10 ms step | `name_open`, `MsgSend` | [`qnx_gateway.cpp:71`](qnx_gateway.cpp#L71) (`MonitorLink`) | Dashboard header: *"decisions by QNX 8.0 safety monitor"*; every stop in the log starts with `SAFE_STOP by QNX safety_monitor` |
 | Operator attention: the arm may move only while the operator watches | `AttentionReport` message; the timer is aimed at the earliest of the heartbeat and attention deadlines | [`safety_monitor.cpp`](safety_monitor.cpp) (`rearm`), [`safety_core.cpp`](safety_core.cpp) (`on_attention`) | Turn on eye tracking, look away: **HOLD**, then after 3 s QNX prints `operator inattentive: SAFE_STOP` |
+| Only the operator can restart the arm after a stop | `ConnectClientInfo` (sender's uid and pid from the kernel); gateway runs as `qnxuser` via `on -u` | [`safety_monitor.cpp:252`](safety_monitor.cpp#L252), [`operator_console.cpp`](operator_console.cpp) | Click **Operator reset** in the browser: QNX prints `RESET REFUSED … (uid 1000)`; type `r` + Enter in the QNX operator console: `OPERATOR RESET` |
 | Priorities: safety first | `on -p 60` / `on -p 50`, `pthread_setschedparam(SCHED_RR, 5)` | [`Makefile`](Makefile) (`qnx-live`), [`cpu_stress.cpp:11`](cpu_stress.cpp#L11) | **Stress the CPU (60 s)**: 100% load at priority 5, no safety stop, timing chart |
 | Fault-injection controller for 14 scenarios | `name_open`, `MsgSend` | [`controller.cpp`](controller.cpp) | `make qnx-scenarios`: one `RESULT,…` line per run |
-| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `70 tests, 0 failed` on QNX |
+| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `76 tests, 0 failed` on QNX |
 
 Results measured on QNX (details in [qnx/README.md](qnx/README.md)):
 
 | Test on QNX 8.0 (QEMU) | Result |
 |---|---|
-| Unit and property tests | 70 / 70 pass |
+| Unit and property tests | 76 / 76 pass |
 | 14 fault scenarios × 8 repeats | 112 / 112 pass |
 | Live demo: force, wound, crash, rogue commands | every one stopped by the QNX monitor (contact force at 16.4 N peak; crash seen ~60 ms after the last approved move) |
 | Operator attention: look away 1 s / 4 s / tracker silent | hold and resume / `operator inattentive` stop / `attention sensor silent` stop, all decided by the QNX monitor |
@@ -83,7 +84,7 @@ The rules, checked on every move ([`safety_core.cpp`](safety_core.cpp), traced t
 ### 1. Without QNX (any Mac or Linux machine)
 
 ```sh
-make test          # 70 unit + property tests (ASan/UBSan)
+make test          # 76 unit + property tests (ASan/UBSan)
 make campaign      # 14 fault scenarios × 200 trials, simulated time
 make demo          # dashboard + simulator: open http://localhost:8080
 make mujoco-setup  # once: Python venv with MuJoCo
@@ -96,10 +97,12 @@ One-time setup (QNX SDP 8.0 in Docker, QEMU, the QNX image): see [qnx/README.md]
 
 ```sh
 make qnx-boot                 # terminal 1: boot QNX in QEMU (quit: Ctrl-A, X)
-make qnx-test                 # build with q++, copy to QNX, run the 70 tests on QNX
+make qnx-test                 # build with q++, copy to QNX, run the 76 tests on QNX
 make qnx-scenarios REPEATS=4  # all 14 fault scenarios through the real QNX processes
 make qnx-report               # results → build/qnx-report.html
-make qnx-live                 # terminal 2: safety_monitor + gateway on QNX
+make qnx-live                 # terminal 2: monitor + gateway on QNX; this terminal
+                              #   becomes the operator console (r + Enter = reset)
+make qnx-live ATTENTION=1     # same, with operator attention made mandatory
 make mujoco PORT=8088         # terminal 3: 3D arm; open http://localhost:8088
 ```
 
@@ -119,14 +122,15 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | **Hand gestures (camera AI)** | Index fingertip steers (MediaPipe, runs locally in the browser) |
 | **Operator attention (eye tracking)** on, then look away | **HOLD: operator looking away** with a countdown; look back to continue, or after 3 s **SAFE STOP: operator inattentive** |
 | **Download attention log (CSV)** | Per-100 ms trace: head turn/tilt, eye closure, gaze, blink rate, PERCLOS, what the monitor decided |
-| **Operator reset** | Motion re-enabled |
+| **Operator reset** | Mac simulator: motion re-enabled. **On QNX: refused** (the browser isn't trusted to restart the arm); type `r` + Enter in the QNX operator console instead |
 
 ## Repository map
 
 | Path | What it is |
 |---|---|
 | `safety_core.hpp/.cpp` | The rules and the latched stop. Plain C++, no QNX, no heap after construction; shared by every build |
-| `safety_monitor.cpp` | QNX process: IPC server + timer-pulse watchdog around the core |
+| `safety_monitor.cpp` | QNX process: IPC server + timer-pulse watchdog around the core; operator-only reset |
+| `operator_console.cpp` | QNX process: the reset button, the only process allowed to clear a stop |
 | `qnx_gateway.cpp` | QNX process: serves the dashboard, forwards every move, force reading and reset with `MsgSend` |
 | `controller.cpp`, `scenarios.*` | QNX fault-injection controller and the 14 scenarios |
 | `protocol.hpp` | QNX message layouts (size-checked) |
@@ -146,13 +150,18 @@ The repository was created on 8 Nov 2026; the full history is in the commits.
 - **8 Nov**: QNX monitor and controller over `MsgSend`; absolute-deadline timer watchdog; portable safety core with unit and property tests; CI; 2D envelope (speed, acceleration, no-go zones); 14-scenario fault campaign; browser dashboard with hand tracking and AI autopilot.
 - **10 Nov**: first build and run on real QNX 8.0 (aarch64le, QEMU) from an Apple Silicon Mac; QEMU timing profile; QNX gateway so QNX makes the live decisions; MuJoCo arm with contact-force rule; QNX results report; remote-ultrasound scenario; CPU stress test with live timing chart.
 - **24 Nov**: operator attention monitoring (SR-11): webcam eye and head tracking in the browser; the QNX monitor stops the arm if the operator looks away for more than 3 s or the tracker goes silent; fatigue trace (blink rate, PERCLOS) logged to CSV.
+- **27 Nov**: security hardening: only the operator console can reset a stop (sender credentials checked with `ConnectClientInfo`, gateway runs unprivileged), origin and host checks against cross-site WebSocket hijacking and DNS rebinding, mandatory attention mode; [SECURITY.md](SECURITY.md).
+
+## Security
+
+The design assumes everything except the ~800-line QNX monitor can be compromised: a hacked AI, gateway or web page can at worst stop the arm, never move it outside the envelope or restart it. Controls include QNX process isolation, operator-only reset checked with the sender's kernel credentials, origin and host checks against cross-site WebSocket hijacking and DNS rebinding, and mandatory attention (`--require-attention`). Threat model, controls, evidence and known gaps: **[SECURITY.md](SECURITY.md)**.
 
 ## Limitations
 
 - **Timing comes from an emulator.** QEMU software emulation is not real-time; the `qemu` profile widens the deadline to 50 ms. The 15 ms `hardware` profile is the design target and needs real hardware (for example a Raspberry Pi 4) to be verified.
-- The force reading and the attention signal reach the monitor through the gateway; a real system would wire sensors to the monitor directly, and make attention monitoring a setting the planner cannot switch off.
+- The force reading and the attention signal reach the monitor through the gateway; a real system would wire sensors to the monitor directly.
 - Webcam attention tracking is a heuristic (face present, eyes open, head and eyes towards the screen), not a validated vigilance measure; blink rate and PERCLOS are logged only.
-- The monitor trusts one controller and does not authenticate it; there is no hardware watchdog or independent safety circuit.
+- One controller is assumed; there is no hardware watchdog, physical reset button or independent safety circuit (see [SECURITY.md](SECURITY.md)).
 - The motion limits are scaled up for a visible demo (0.5 m/s is far faster than a clinical robot).
 
 ## License

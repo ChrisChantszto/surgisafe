@@ -573,6 +573,48 @@ TEST(sr11_attention_does_not_overwrite_earlier_stop) {
     CHECK(core.stop_reason() == StopReason::MonitorFault);
 }
 
+Envelope required_attention() {
+    Envelope env = default_envelope();
+    env.attention_required = true;
+    return env;
+}
+
+TEST(sr11_required_allows_heartbeats_before_first_report) {
+    SafetyCore core(required_attention(), {1.0, 1.0});
+    FakeClock clock;
+    for (std::uint32_t c = 0; c < 100; ++c) {  // Holding still for 1 s.
+        CHECK(send(core, clock, c, {1.0, 1.0}).permitted);
+    }
+    CHECK(!core.stopped());
+}
+
+TEST(sr11_required_blocks_motion_before_first_report) {
+    SafetyCore core(required_attention(), {1.0, 1.0});
+    FakeClock clock;
+    CHECK(send(core, clock, 0, {1.0, 1.0}).permitted);
+    expect_rejected(core, clock, 1, {1.01, 1.0},
+                    StopReason::AttentionSensorSilent);
+}
+
+TEST(sr11_required_cannot_be_switched_off) {
+    SafetyCore core(required_attention(), {1.0, 1.0});
+    FakeClock clock;
+    core.on_attention(true, true, clock.now);
+    core.on_attention(false, false, clock.advance_ms(10));  // Ignored.
+    CHECK(core.attention_enabled());
+    core.on_tick(clock.advance_ms(600));  // No real report for 610 ms.
+    CHECK(core.stop_reason() == StopReason::AttentionSensorSilent);
+}
+
+TEST(sr11_optional_monitoring_can_still_be_switched_off) {
+    SafetyCore core({}, {1.0, 1.0});  // attention_required = false.
+    FakeClock clock;
+    core.on_attention(true, true, clock.now);
+    core.on_attention(false, false, clock.advance_ms(10));
+    CHECK(!core.attention_enabled());
+    CHECK(send(core, clock, 0, {1.01, 1.0}).permitted);
+}
+
 // --- Geometry helpers ------------------------------------------------------
 
 TEST(geometry_distance_to_segment) {

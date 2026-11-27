@@ -27,6 +27,7 @@ ssh)
 deploy)
     files=("$REPO"/build/qnx/safety_monitor "$REPO"/build/qnx/controller
            "$REPO"/build/qnx/safety_core_test "$REPO"/build/qnx/qnx_gateway
+           "$REPO"/build/qnx/operator_console
            "$REPO"/qnx/vm/scenarios_on_target.sh)
     for f in "${files[@]}"; do
         [ -f "$f" ] || { echo "Missing $f (run make qnx-build)" >&2; exit 1; }

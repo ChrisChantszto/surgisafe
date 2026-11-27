@@ -26,10 +26,10 @@ LIVE_HDR := live_controller.hpp
 STRESS_SRC := cpu_stress.cpp
 STRESS_HDR := cpu_stress.hpp
 NET_SRC  := net/sha1.cpp net/ws_server.cpp
-NET_HDR  := net/sha1.hpp net/ws_server.hpp
+NET_HDR  := net/sha1.hpp net/ws_server.hpp net/origin_policy.hpp
 
 TEST_SRC := tests/safety_core_test.cpp tests/property_test.cpp tests/live_test.cpp
-TEST_HDR := tests/test_framework.hpp
+TEST_HDR := tests/test_framework.hpp net/origin_policy.hpp
 
 $(BUILD)/safety_core_test: $(TEST_SRC) $(TEST_HDR) $(CORE_SRC) $(CORE_HDR) $(LIVE_SRC) $(LIVE_HDR) net/sha1.cpp net/sha1.hpp
 	@mkdir -p $(BUILD)
@@ -51,7 +51,7 @@ PORT ?= 8080
 .PHONY: demo sim
 sim: $(BUILD)/sim_server
 demo: $(BUILD)/sim_server
-	./$(BUILD)/sim_server --port $(PORT) --dir dashboard
+	./$(BUILD)/sim_server --port $(PORT) --dir dashboard $(if $(filter 1,$(ATTENTION)),--require-attention,)
 
 # ---- MuJoCo robot-arm simulation (Python) ---------------------------------
 MUJOCO_VENV := .venv-mujoco
@@ -101,8 +101,13 @@ $(BUILD)/qnx/qnx_gateway: qnx_gateway.cpp $(LIVE_SRC) $(LIVE_HDR) $(NET_SRC) $(N
 	@mkdir -p $(BUILD)/qnx
 	$(QCC) $(QNX_CXXFLAGS) qnx_gateway.cpp $(LIVE_SRC) $(NET_SRC) $(STRESS_SRC) $(CORE_SRC) -lsocket -o $@
 
+# Operator console: the only process allowed to reset a safe stop.
+$(BUILD)/qnx/operator_console: operator_console.cpp $(CORE_SRC) $(CORE_HDR) protocol.hpp
+	@mkdir -p $(BUILD)/qnx
+	$(QCC) $(QNX_CXXFLAGS) operator_console.cpp $(CORE_SRC) -o $@
+
 .PHONY: qnx
-qnx: $(BUILD)/qnx/safety_monitor $(BUILD)/qnx/controller $(BUILD)/qnx/safety_core_test $(BUILD)/qnx/qnx_gateway
+qnx: $(BUILD)/qnx/safety_monitor $(BUILD)/qnx/controller $(BUILD)/qnx/safety_core_test $(BUILD)/qnx/qnx_gateway $(BUILD)/qnx/operator_console
 
 # ---- QNX workflow, run from the Mac ---------------------------------------
 # Needs the qnx-build container (qnx/docker/setup.sh) with the SDP in
@@ -126,10 +131,16 @@ qnx-test: qnx-deploy
 qnx-scenarios: qnx-deploy
 	qnx/vm/target.sh ssh /data/surgisafe/scenarios_on_target.sh $(REPEATS) $(PROFILE)
 
-# Live demo with QNX in charge: safety_monitor + gateway on QNX. Then open
-# http://localhost:8088 and run `make mujoco PORT=8088` in another terminal.
+# Live demo with QNX in charge. Then open http://localhost:8088 and run
+# `make mujoco PORT=8088` in another terminal.
+#   safety_monitor  root, priority 60: the only trusted process
+#   qnx_gateway     unprivileged user qnxuser, priority 50: untrusted, so
+#                   it can never reset a safe stop
+#   operator_console root, in this terminal: type r + Enter to reset
+# ATTENTION=1 makes operator attention mandatory (--require-attention).
+LIVE_MONITOR_FLAGS := $(if $(filter 1,$(ATTENTION)),--require-attention,)
 qnx-live: qnx-deploy
-	qnx/vm/target.sh ssh -t 'cd /data/surgisafe && (on -p 60 ./safety_monitor --profile $(PROFILE) &) && sleep 1 && on -p 50 ./qnx_gateway --profile $(PROFILE) --dir dashboard; slay -f safety_monitor'
+	qnx/vm/target.sh ssh -t 'cd /data/surgisafe && slay -f qnx_gateway safety_monitor operator_console 2>/dev/null; (on -p 60 ./safety_monitor --profile $(PROFILE) $(LIVE_MONITOR_FLAGS) &) && sleep 1 && (on -u qnxuser -p 50 ./qnx_gateway --profile $(PROFILE) --dir dashboard &) && sleep 1 && ./operator_console; slay -f qnx_gateway; slay -f safety_monitor'
 
 # Fetch the last qnx-scenarios results and build build/qnx-report.html.
 qnx-report:

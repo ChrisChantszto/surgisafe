@@ -120,6 +120,11 @@ StopReason SafetyCore::check(std::uint32_t cycle, Point p,
     }
     const StopReason attention = attention_check(now_ns);
     if (attention != StopReason::None) return attention;
+    if (env_.attention_required && !attention_enabled_ &&
+        distance(position_, p) > kTolerance) {
+        // Attention is mandatory but the sensor has never reported.
+        return StopReason::AttentionSensorSilent;
+    }
     if (!inside_bounds(env_, p)) return StopReason::OutOfWorkspace;
     if (segment_hits_zone(env_, position_, p)) return StopReason::NoGoZone;
 
@@ -177,6 +182,7 @@ void SafetyCore::on_attention(bool enabled, bool attentive,
                               std::uint64_t now_ns) {
     if (stopped()) return;
     if (!enabled) {
+        if (env_.attention_required) return;  // Not the planner's choice.
         attention_enabled_ = false;
         attentive_ = false;
         return;

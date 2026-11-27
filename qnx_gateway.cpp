@@ -32,6 +32,7 @@
 
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -110,7 +111,7 @@ private:
     bool reply(const void* req, std::size_t len, MonitorView& v) {
         MonitorStatus st{};
         if (MsgSend(coid_, req, len, &st, sizeof st) == -1) {
-            std::perror("MsgSend(status)");
+            if (errno != EPERM) std::perror("MsgSend(status)");
             return false;
         }
         v.stopped = st.stopped != 0;
@@ -270,11 +271,18 @@ int main(int argc, char** argv) {
                 check_stop(was, now);
             }
         } else if (cmd == "reset") {
-            if (view.stopped && monitor.simple(kResetRequest, view) &&
-                !view.stopped) {
-                ctl.reset(view.position);
-                last_accept_ns = 0;
-                notify("info", "Operator reset accepted by QNX safety_monitor");
+            // The monitor refuses resets from the gateway (it is the
+            // controller, and runs as an unprivileged user): only the
+            // operator console on QNX can restart the arm.
+            if (view.stopped) {
+                if (monitor.simple(kResetRequest, view)) {
+                    notify("info", "Reset accepted by QNX safety_monitor");
+                } else if (errno == EPERM) {
+                    notify("fault",
+                           "Reset refused by QNX safety_monitor: the "
+                           "dashboard is not trusted to restart the arm. "
+                           "Type r + Enter in the QNX operator console.");
+                }
             }
         } else if (cmd == "freeze") {
             double ms = 20;
@@ -338,6 +346,14 @@ int main(int argc, char** argv) {
         }
         const double decide_us = (now_ns() - t0) / 1e3;
         check_stop(was, now);
+        if (was && !view.stopped) {
+            // The operator reset the monitor (from the operator console):
+            // restart the controller where the arm is, at rest.
+            ctl.reset(view.position);
+            last_accept_ns = 0;
+            notify("info", "Operator reset on the QNX console: motion "
+                           "re-enabled");
+        }
 
         Telemetry t;
         t.cycle = last_cycle;

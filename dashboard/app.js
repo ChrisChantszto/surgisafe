@@ -42,6 +42,14 @@ function connect() {
         ? 'Connected · decisions by QNX 8.0 safety monitor'
         : 'Connected · Mac simulator';
       $('freeze-btn').textContent = `Network lag: freeze ${freezeMs()} ms`;
+      // On QNX only the operator console can clear a stop.
+      $('reset').textContent = msg.source === 'qnx'
+        ? 'Operator reset (on the QNX console)' : 'Operator reset';
+      // Attention required by the monitor's configuration: the page cannot
+      // opt out, so start tracking and lock the switch.
+      $('att-toggle').disabled = !!msg.attention_required;
+      $('att-required').hidden = !msg.attention_required;
+      if (msg.attention_required && !attention.on) startAttention();
     }
     else if (msg.type === 'state') onState(msg);
     else if (msg.type === 'event') log(msg.level, msg.text);
@@ -79,7 +87,10 @@ function onState(s) {
     const extra = s.reason === 'watchdog timeout' && s.silence_ms
       ? ` (${s.silence_ms.toFixed(1)} ms of silence)` : '';
     const why = REASON_TEXT[s.reason] ? ` ${REASON_TEXT[s.reason]}.` : '';
-    setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${extra}.${why} Probe lifted; motion latched off until operator reset.`);
+    const who = env && env.source === 'qnx'
+      ? 'until the operator types r + Enter in the QNX operator console'
+      : 'until operator reset';
+    setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${extra}.${why} Probe lifted; motion latched off ${who}.`);
   } else if (s.att_on && !s.att_ok) {
     const limit = (env && env.attention_limit_ms) || 3000;
     setStatus('hold', 'HOLD: operator looking away',
@@ -502,6 +513,7 @@ async function startAttention() {
 }
 
 function stopAttention() {
+  if (env && env.attention_required) return;  // Not the page's choice.
   attention.on = false;
   attention.ready = false;
   attention.attentive = false;
@@ -725,6 +737,7 @@ document.querySelectorAll('[data-fault]').forEach((b) => {
 });
 
 $('att-toggle').addEventListener('change', (e) => {
+  if (env && env.attention_required) { e.target.checked = true; return; }
   if (e.target.checked) startAttention(); else stopAttention();
 });
 $('att-download').addEventListener('click', downloadAttentionLog);

@@ -1,4 +1,5 @@
 #include "net/ws_server.hpp"
+#include "net/origin_policy.hpp"
 #include "net/sha1.hpp"
 
 #include <arpa/inet.h>
@@ -203,7 +204,24 @@ void WsServer::handle_http(Conn& c) {
     std::string method, path;
     first >> method >> path;
 
-    if (lower(header(request, "Upgrade")) == "websocket") {
+    // Only pages served from this machine may use the server (see
+    // origin_policy.hpp: cross-site WebSocket hijacking, DNS rebinding).
+    const std::string host = header(request, "Host");
+    const bool upgrade = lower(header(request, "Upgrade")) == "websocket";
+    if (!(upgrade ? websocket_allowed(host, header(request, "Origin"))
+                  : request_allowed(host))) {
+        std::fprintf(stderr, "Refused %s from Host '%s' Origin '%s'\n",
+                     upgrade ? "WebSocket" : "HTTP request",
+                     host.substr(0, 80).c_str(),
+                     header(request, "Origin").substr(0, 80).c_str());
+        c.out += http_response(403, "Forbidden", "text/plain",
+                               "forbidden: not a local page\n");
+        c.close_after_flush = true;
+        flush(c);
+        return;
+    }
+
+    if (upgrade) {
         const std::string key = header(request, "Sec-WebSocket-Key");
         if (method != "GET" || key.empty() || key.size() > 64) {
             c.out += http_response(400, "Bad Request", "text/plain", "bad\n");

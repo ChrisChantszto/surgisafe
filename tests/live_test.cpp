@@ -2,6 +2,7 @@
 // interactive LiveController working against the real SafetyCore.
 
 #include "live_controller.hpp"
+#include "net/origin_policy.hpp"
 #include "net/sha1.hpp"
 #include "safety_core.hpp"
 #include "test_framework.hpp"
@@ -22,6 +23,36 @@ std::string hex(const std::array<std::uint8_t, 20>& d) {
         s.push_back(k[b & 15]);
     }
     return s;
+}
+
+// --- Origin policy (cross-site WebSocket hijacking, DNS rebinding) ---------
+
+TEST(origin_allows_local_pages_and_tools) {
+    using namespace surgisafe::net;
+    CHECK(request_allowed("localhost:8080"));
+    CHECK(request_allowed("127.0.0.1:8088"));
+    CHECK(request_allowed("LOCALHOST"));
+    CHECK(request_allowed("[::1]:8080"));
+    CHECK(websocket_allowed("localhost:8088", "http://localhost:8088"));
+    CHECK(websocket_allowed("127.0.0.1:8080", "http://127.0.0.1:8080"));
+    CHECK(websocket_allowed("localhost:8080", ""));  // MuJoCo bridge, tools.
+}
+
+TEST(origin_refuses_other_sites) {
+    using namespace surgisafe::net;
+    // A page on another site trying to drive the arm.
+    CHECK(!websocket_allowed("localhost:8088", "https://evil.example"));
+    CHECK(!websocket_allowed("localhost:8088", "http://localhost:9999"));
+    CHECK(!websocket_allowed("localhost:8088", "null"));
+    // DNS rebinding: the attacker's name resolves to 127.0.0.1.
+    CHECK(!request_allowed("evil.example:8088"));
+    CHECK(!websocket_allowed("evil.example:8088", "http://evil.example:8088"));
+    CHECK(!request_allowed("localhost.evil.example"));
+    CHECK(!request_allowed("127.0.0.1.nip.io:8080"));
+    CHECK(!request_allowed(""));
+    CHECK(!request_allowed("localhost:"));
+    CHECK(!request_allowed("localhost:80a"));
+    CHECK(!request_allowed("[::1"));
 }
 
 // --- Handshake helpers (published test vectors) ----------------------------
