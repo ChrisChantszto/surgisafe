@@ -24,17 +24,19 @@ Everything below runs on **QNX OS 8.0 (aarch64le) under QEMU**, built with the *
 | Safety monitor process, sole owner of the arm position | `name_attach`, `MsgReceive`, `MsgReply` | [`safety_monitor.cpp:115`](safety_monitor.cpp#L115), [`:138`](safety_monitor.cpp#L138) | `make qnx-live` prints `Safety monitor ready (profile qemu, deadline 50 ms)` |
 | Watchdog: stops the arm if no approved move arrives in time | `timer_create` + `SIGEV_PULSE_INIT` pulse, armed with `TIMER_ABSTIME` | [`safety_monitor.cpp:56`](safety_monitor.cpp#L56) (`WatchdogTimer`) | Click **Crash the controller**: QNX prints `WATCHDOG TIMEOUT: SAFE_STOP` |
 | Gateway: the untrusted controller, asks permission for every 10 ms step | `name_open`, `MsgSend` | [`qnx_gateway.cpp:65`](qnx_gateway.cpp#L65) (`MonitorLink`) | Dashboard header: *"decisions by QNX 8.0 safety monitor"*; every stop in the log starts with `SAFE_STOP by QNX safety_monitor` |
+| Operator attention: the arm may move only while the operator watches | `AttentionReport` message; the timer is aimed at the earliest of the heartbeat and attention deadlines | [`safety_monitor.cpp`](safety_monitor.cpp) (`rearm`), [`safety_core.cpp`](safety_core.cpp) (`on_attention`) | Turn on eye tracking, look away: **HOLD**, then after 3 s QNX prints `operator inattentive: SAFE_STOP` |
 | Priorities: safety first | `on -p 60` / `on -p 50`, `pthread_setschedparam(SCHED_RR, 5)` | [`Makefile`](Makefile) (`qnx-live`), [`cpu_stress.cpp:11`](cpu_stress.cpp#L11) | **Stress the CPU (60 s)**: 100% load at priority 5, no safety stop, timing chart |
 | Fault-injection controller for 14 scenarios | `name_open`, `MsgSend` | [`controller.cpp`](controller.cpp) | `make qnx-scenarios`: one `RESULT,…` line per run |
-| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `60 tests, 0 failed` on QNX |
+| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `70 tests, 0 failed` on QNX |
 
 Results measured on QNX (details in [qnx/README.md](qnx/README.md)):
 
 | Test on QNX 8.0 (QEMU) | Result |
 |---|---|
-| Unit and property tests | 60 / 60 pass |
+| Unit and property tests | 70 / 70 pass |
 | 14 fault scenarios × 8 repeats | 112 / 112 pass |
 | Live demo: force, wound, crash, rogue commands | every one stopped by the QNX monitor (contact force at 16.4 N peak; crash seen ~60 ms after the last approved move) |
+| Operator attention: look away 1 s / 4 s / tracker silent | hold and resume / `operator inattentive` stop / `attention sensor silent` stop, all decided by the QNX monitor |
 | 60 s at 100% CPU load (priority 5) | 6,001 cycles, **0 safety stops**; worst decision 0.59 ms |
 
 ## How it works
@@ -47,7 +49,7 @@ Mac                                        QNX 8.0 (QEMU, aarch64le)
 │ MuJoCo arm (physics)    │   :8088        │        │ MsgSend            ▲ MsgReply        │
 │  moves only to approved │◄── approved ───│        ▼                    │                │
 │  positions, sends force │    positions   │ safety_monitor   priority 60   (trusted)    │
-└─────────────────────────┘                │   checks 7 rules, owns the position,        │
+└─────────────────────────┘                │   checks 8 rules, owns the position,        │
                                            │   QNX timer pulse = watchdog                │
                                            │ CPU stress threads  priority 5              │
                                            └─────────────────────────────────────────────┘
@@ -71,6 +73,8 @@ The rules, checked on every move ([`safety_core.cpp`](safety_core.cpp), traced t
 | 6 | Acceleration limit | Step changed by more than 0.02 per cycle |
 | 7 | No-go zone | Path enters or crosses the wound |
 | 8 | Contact force | Force above 5 N, or an invalid sensor reading |
+| 9 | Operator inattentive | Eye tracking on, and the operator looked away for more than 3 s |
+| 10 | Attention sensor silent | Eye tracking on, and no attention report for 500 ms |
 
 ## Build and run
 
@@ -79,7 +83,7 @@ The rules, checked on every move ([`safety_core.cpp`](safety_core.cpp), traced t
 ### 1. Without QNX (any Mac or Linux machine)
 
 ```sh
-make test          # 60 unit + property tests (ASan/UBSan)
+make test          # 70 unit + property tests (ASan/UBSan)
 make campaign      # 14 fault scenarios × 200 trials, simulated time
 make demo          # dashboard + simulator: open http://localhost:8080
 make mujoco-setup  # once: Python venv with MuJoCo
@@ -92,7 +96,7 @@ One-time setup (QNX SDP 8.0 in Docker, QEMU, the QNX image): see [qnx/README.md]
 
 ```sh
 make qnx-boot                 # terminal 1: boot QNX in QEMU (quit: Ctrl-A, X)
-make qnx-test                 # build with q++, copy to QNX, run the 60 tests on QNX
+make qnx-test                 # build with q++, copy to QNX, run the 70 tests on QNX
 make qnx-scenarios REPEATS=4  # all 14 fault scenarios through the real QNX processes
 make qnx-report               # results → build/qnx-report.html
 make qnx-live                 # terminal 2: safety_monitor + gateway on QNX
@@ -113,6 +117,8 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | **Hacked: rogue commands** | **SAFE STOP: acceleration** or **speed limit** |
 | **Stress the CPU (60 s)** while auto-scanning | Shaded band on the timing chart, no stop |
 | **Hand gestures (camera AI)** | Index fingertip steers (MediaPipe, runs locally in the browser) |
+| **Operator attention (eye tracking)** on, then look away | **HOLD: operator looking away** with a countdown; look back to continue, or after 3 s **SAFE STOP: operator inattentive** |
+| **Download attention log (CSV)** | Per-100 ms trace: head turn/tilt, eye closure, gaze, blink rate, PERCLOS, what the monitor decided |
 | **Operator reset** | Motion re-enabled |
 
 ## Repository map
@@ -131,7 +137,7 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | `sim/mujoco/` | MuJoCo arm: inverse kinematics, contact force, viewer |
 | `tests/`, `tools/` | Tests, fault campaign, QNX report generator |
 | `qnx/` | Docker SDP container, QEMU boot/image scripts, target helpers |
-| `docs/HAZARDS.md` | Hazards H-1…H-9 → safety requirements SR-1…SR-10 → tests |
+| `docs/HAZARDS.md` | Hazards H-1…H-10 → safety requirements SR-1…SR-11 → tests |
 
 ## Built during the QNX hackathon (Nov 2026)
 
@@ -139,11 +145,13 @@ The repository was created on 8 Nov 2026; the full history is in the commits.
 
 - **8 Nov**: QNX monitor and controller over `MsgSend`; absolute-deadline timer watchdog; portable safety core with unit and property tests; CI; 2D envelope (speed, acceleration, no-go zones); 14-scenario fault campaign; browser dashboard with hand tracking and AI autopilot.
 - **10 Nov**: first build and run on real QNX 8.0 (aarch64le, QEMU) from an Apple Silicon Mac; QEMU timing profile; QNX gateway so QNX makes the live decisions; MuJoCo arm with contact-force rule; QNX results report; remote-ultrasound scenario; CPU stress test with live timing chart.
+- **24 Nov**: operator attention monitoring (SR-11): webcam eye and head tracking in the browser; the QNX monitor stops the arm if the operator looks away for more than 3 s or the tracker goes silent; fatigue trace (blink rate, PERCLOS) logged to CSV.
 
 ## Limitations
 
 - **Timing comes from an emulator.** QEMU software emulation is not real-time; the `qemu` profile widens the deadline to 50 ms. The 15 ms `hardware` profile is the design target and needs real hardware (for example a Raspberry Pi 4) to be verified.
-- The force reading reaches the monitor through the gateway; a real system would wire the sensor to the monitor directly.
+- The force reading and the attention signal reach the monitor through the gateway; a real system would wire sensors to the monitor directly, and make attention monitoring a setting the planner cannot switch off.
+- Webcam attention tracking is a heuristic (face present, eyes open, head and eyes towards the screen), not a validated vigilance measure; blink rate and PERCLOS are logged only.
 - The monitor trusts one controller and does not authenticate it; there is no hardware watchdog or independent safety circuit.
 - The motion limits are scaled up for a visible demo (0.5 m/s is far faster than a clinical robot).
 

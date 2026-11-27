@@ -43,6 +43,14 @@ struct Envelope {
     std::uint64_t watchdog_timeout_ns = 15ULL * 1000 * 1000;
     // Max contact force the instrument may exert, from the force sensor.
     double max_contact_force_n = 5.0;
+    // Operator attention (SR-11), only while attention monitoring is on:
+    // the attention sensor (eye/face tracking) must report at least this
+    // often...
+    std::uint64_t attention_report_timeout_ns = 500ULL * 1000 * 1000;
+    // ...and the operator may look away for at most this long in one go.
+    // (The planner already holds the arm as soon as the operator looks
+    // away; this limit latches a stop if they do not come back.)
+    std::uint64_t attention_limit_ns = 3000ULL * 1000 * 1000;
     std::array<NoGoZone, kMaxZones> zones{};
     std::size_t zone_count = 0;
 };
@@ -85,6 +93,8 @@ enum class StopReason : std::int32_t {
     AccelLimit = 6,       // Step changed by more than max_step_change.
     NoGoZone = 7,         // Path enters or crosses a no-go zone.
     ContactForce = 8,     // Force sensor above the limit (or invalid).
+    OperatorInattentive = 9,    // Operator looked away for too long.
+    AttentionSensorSilent = 10, // Attention sensor stopped reporting.
 };
 
 const char* to_string(StopReason reason);
@@ -107,8 +117,8 @@ bool segment_hits_zone(const Envelope& env, Point a, Point b);
 // the reason that caused the first stop.
 //
 // Checks on every request, in priority order (the first failure is the
-// reported reason): heartbeat deadline, workspace bounds, no-go zones,
-// speed, acceleration, cycle sequence.
+// reported reason): heartbeat deadline, operator attention (when enabled),
+// workspace bounds, no-go zones, speed, acceleration, cycle sequence.
 //
 // Watchdog: every accepted request sets an *absolute* deadline of
 // (receive time + watchdog_timeout_ns). The deadline is checked both when
@@ -138,6 +148,18 @@ public:
     void on_force(double newtons);
     double last_force() const { return last_force_; }
 
+    // A report from the operator-attention sensor (SR-11). `enabled` turns
+    // attention monitoring on or off; while on, the sensor must keep
+    // reporting (attention_report_timeout_ns) and the operator must not be
+    // inattentive for longer than attention_limit_ns, otherwise the core
+    // latches a stop. Inattention alone does not stop the arm at once: the
+    // planner holds it still, and the stop is the backstop.
+    void on_attention(bool enabled, bool attentive, std::uint64_t now_ns);
+    bool attention_enabled() const { return attention_enabled_; }
+    bool operator_attentive() const { return attentive_; }
+    // How long the operator has been inattentive (0 if attentive or off).
+    std::uint64_t inattentive_ns(std::uint64_t now_ns) const;
+
     bool armed() const { return armed_; }
     bool stopped() const { return reason_ != StopReason::None; }
     // True while the monitor should keep a watchdog timer armed.
@@ -145,6 +167,13 @@ public:
     // Absolute deadline for the next request; meaningful only while
     // watchdog_should_run() is true.
     std::uint64_t deadline_ns() const { return deadline_ns_; }
+    // True while some deadline (heartbeat or attention) needs a timer.
+    bool timer_should_run() const {
+        return (armed_ || attention_enabled_) && !stopped();
+    }
+    // The earliest of all active deadlines; meaningful only while
+    // timer_should_run() is true. The monitor arms its timer for this.
+    std::uint64_t next_deadline_ns() const;
     StopReason stop_reason() const { return reason_; }
     Point position() const { return position_; }
     // The last accepted step (position change per cycle).
@@ -155,6 +184,7 @@ public:
 private:
     void latch(StopReason reason);
     bool deadline_missed(std::uint64_t now_ns) const;
+    StopReason attention_check(std::uint64_t now_ns) const;
     StopReason check(std::uint32_t cycle, Point proposed,
                      std::uint64_t now_ns) const;
 
@@ -165,6 +195,10 @@ private:
     std::uint64_t deadline_ns_ = 0;
     bool armed_ = false;
     double last_force_ = 0.0;
+    bool attention_enabled_ = false;
+    bool attentive_ = false;
+    std::uint64_t attention_report_ns_ = 0;   // Last sensor report.
+    std::uint64_t attentive_since_ns_ = 0;    // Last time seen attentive.
     StopReason reason_ = StopReason::None;
 };
 

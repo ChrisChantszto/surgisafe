@@ -427,6 +427,152 @@ TEST(sr10_force_does_not_overwrite_earlier_stop) {
     CHECK(core.stop_reason() == StopReason::MonitorFault);
 }
 
+// --- SR-11: operator attention --------------------------------------------
+
+constexpr std::uint64_t kMs = 1'000'000ULL;
+
+TEST(sr11_attention_off_by_default_has_no_effect) {
+    SafetyCore core;
+    FakeClock clock;
+    CHECK(!core.attention_enabled());
+    CHECK(send(core, clock, 0, {0.01, 0.0}).permitted);
+    core.on_tick(clock.advance_ms(10'000));  // Long silence, no sensor.
+    CHECK(core.stop_reason() == StopReason::WatchdogTimeout);  // Not SR-11.
+}
+
+TEST(sr11_attentive_operator_keeps_moving) {
+    SafetyCore core;
+    FakeClock clock;
+    std::uint32_t cycle = 0;
+    for (int i = 0; i < 1000; ++i) {  // 10 s, a report every 100 ms.
+        if (i % 10 == 0) core.on_attention(true, true, clock.now);
+        CHECK(send(core, clock, cycle++, {0.0001 * (i + 1), 0.0}).permitted);
+    }
+    CHECK(!core.stopped());
+    CHECK(core.inattentive_ns(clock.now) == 0);
+}
+
+TEST(sr11_looking_away_briefly_is_allowed) {
+    SafetyCore core;
+    FakeClock clock;
+    const std::uint64_t limit = core.envelope().attention_limit_ns;
+    core.on_attention(true, true, clock.now);
+    // Inattentive, reporting every 100 ms, for just under the limit.
+    std::uint64_t elapsed = 0;
+    while (elapsed + 100 * kMs < limit) {
+        core.on_attention(true, false, clock.advance_ms(100));
+        elapsed += 100 * kMs;
+    }
+    CHECK(!core.stopped());
+    CHECK(core.inattentive_ns(clock.now) == elapsed);
+    core.on_attention(true, true, clock.advance_ms(50));
+    CHECK(!core.stopped());
+    CHECK(core.inattentive_ns(clock.now) == 0);
+}
+
+TEST(sr11_looking_away_too_long_latches) {
+    SafetyCore core;
+    FakeClock clock;
+    CHECK(send(core, clock, 0, {0.01, 0.0}).permitted);
+    core.on_attention(true, true, clock.now);
+    for (int i = 0; i < 31 && !core.stopped(); ++i) {
+        core.on_attention(true, false, clock.advance_ms(100));
+    }
+    CHECK(core.stop_reason() == StopReason::OperatorInattentive);
+    // Looking back does not undo a latched stop.
+    core.on_attention(true, true, clock.advance_ms(10));
+    expect_rejected(core, clock, 1, {0.02, 0.0},
+                    StopReason::OperatorInattentive);
+}
+
+TEST(sr11_inattention_limit_caught_by_timer_and_request) {
+    {   // The monitor's timer fires at next_deadline_ns().
+        SafetyCore core;
+        FakeClock clock;
+        core.on_attention(true, false, clock.now);
+        CHECK(core.timer_should_run());
+        const std::uint64_t at =
+            clock.now + core.envelope().attention_limit_ns;
+        // Keep the sensor alive so only the inattention limit can expire.
+        while (clock.now + 100 * kMs < at) {
+            core.on_attention(true, false, clock.advance_ms(100));
+        }
+        CHECK(core.next_deadline_ns() == at);  // Timer aims at the limit.
+        core.on_tick(at);
+        CHECK(!core.stopped());  // Exactly on the deadline is still fine.
+        core.on_tick(at + 1);
+        CHECK(core.stop_reason() == StopReason::OperatorInattentive);
+    }
+    {   // A move request after the limit is refused even without a tick.
+        SafetyCore core;
+        FakeClock clock;
+        core.on_attention(true, false, clock.now);
+        std::uint32_t cycle = 0;
+        Decision d{true, StopReason::None, {0, 0}};
+        for (int i = 0; i < 400 && d.permitted; ++i) {
+            if (i % 10 == 0) core.on_attention(true, false, clock.now);
+            d = send(core, clock, cycle++, core.position());
+        }
+        CHECK(!d.permitted);
+        CHECK(d.reason == StopReason::OperatorInattentive);
+    }
+}
+
+TEST(sr11_silent_attention_sensor_latches) {
+    SafetyCore core;
+    FakeClock clock;
+    core.on_attention(true, true, clock.now);
+    const std::uint64_t timeout = core.envelope().attention_report_timeout_ns;
+    CHECK(core.next_deadline_ns() == clock.now + timeout);
+    core.on_tick(clock.advance_ns(timeout));
+    CHECK(!core.stopped());
+    core.on_tick(clock.advance_ns(1));
+    CHECK(core.stop_reason() == StopReason::AttentionSensorSilent);
+}
+
+TEST(sr11_late_report_does_not_excuse_silence) {
+    SafetyCore core;
+    FakeClock clock;
+    core.on_attention(true, true, clock.now);
+    const std::uint64_t timeout = core.envelope().attention_report_timeout_ns;
+    core.on_attention(true, true, clock.advance_ns(timeout + 1));
+    CHECK(core.stop_reason() == StopReason::AttentionSensorSilent);
+}
+
+TEST(sr11_disabling_stops_monitoring) {
+    SafetyCore core;
+    FakeClock clock;
+    core.on_attention(true, false, clock.now);
+    core.on_attention(false, false, clock.advance_ms(100));
+    CHECK(!core.attention_enabled());
+    CHECK(!core.timer_should_run());
+    core.on_tick(clock.advance_ms(60'000));
+    CHECK(!core.stopped());
+}
+
+TEST(sr11_next_deadline_is_earliest_of_all) {
+    SafetyCore core;
+    FakeClock clock;
+    CHECK(send(core, clock, 0, {0.01, 0.0}).permitted);
+    CHECK(core.next_deadline_ns() == core.deadline_ns());  // Heartbeat only.
+    core.on_attention(true, true, clock.now);
+    // The heartbeat (15 ms) is earlier than the sensor timeout (500 ms).
+    CHECK(core.next_deadline_ns() == core.deadline_ns());
+    SafetyCore idle;
+    idle.on_attention(true, true, clock.now);
+    CHECK(idle.next_deadline_ns() ==
+          clock.now + idle.envelope().attention_report_timeout_ns);
+}
+
+TEST(sr11_attention_does_not_overwrite_earlier_stop) {
+    SafetyCore core;
+    FakeClock clock;
+    core.on_attention(true, false, clock.now);
+    core.on_fault();
+    core.on_tick(clock.advance_ms(60'000));
+    CHECK(core.stop_reason() == StopReason::MonitorFault);
+}
+
 // --- Geometry helpers ------------------------------------------------------
 
 TEST(geometry_distance_to_segment) {
@@ -488,6 +634,8 @@ TEST(reason_names_and_wire_values) {
     CHECK(static_cast<int>(StopReason::AccelLimit) == 6);
     CHECK(static_cast<int>(StopReason::NoGoZone) == 7);
     CHECK(static_cast<int>(StopReason::ContactForce) == 8);
+    CHECK(static_cast<int>(StopReason::OperatorInattentive) == 9);
+    CHECK(static_cast<int>(StopReason::AttentionSensorSilent) == 10);
     CHECK(std::string_view(to_string(StopReason::NoGoZone)) == "no-go zone");
     CHECK(std::string_view(to_string(static_cast<StopReason>(42))) ==
           "unknown");

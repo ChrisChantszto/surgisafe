@@ -27,6 +27,7 @@ cycle. All limits live in one `Envelope` struct ([safety_core.hpp](../safety_cor
 | H-7 | Violent jerk or sudden reversal | Planner switching targets abruptly, noisy tracking input |
 | H-8 | Instrument enters or cuts across a critical structure | Planner ignores anatomy, tracking error, deliberate bad command |
 | H-9 | Instrument presses too hard on tissue | Planner steers into tissue, tracking error, faulty or disconnected force sensor |
+| H-10 | The arm moves while the remote operator is not watching | Operator distracted, drowsy or away from the console; an AI auto-scan left unsupervised; attention tracker frozen |
 
 ## Safety requirements
 
@@ -42,14 +43,15 @@ cycle. All limits live in one `Envelope` struct ([safety_core.hpp](../safety_cor
 | SR-8 | A move is committed only if the step differs from the previous step by ≤ `max_step_change` (0.02) | H-7 | `SafetyCore::check` |
 | SR-9 | A move is committed only if the straight path from the current position to the target does not enter any no-go zone | H-8 | `segment_hits_zone`, `SafetyCore::check` |
 | SR-10 | If the measured contact force exceeds `max_contact_force_n` (5 N), or the reading is not a valid number, the monitor latches a safe stop; the arm then holds where the tip physically is and retracts the instrument | H-9 | `SafetyCore::on_force`; force from the MuJoCo simulation (`sim/mujoco/bridge.py`) |
+| SR-11 | While attention monitoring is on: the planner holds the arm as soon as the operator looks away; the monitor latches a safe stop if the operator stays inattentive for more than `attention_limit_ns` (3 s), or if the attention sensor reports less often than `attention_report_timeout_ns` (500 ms). A late report does not excuse the silence before it. The monitor's QNX timer is aimed at the earliest of the heartbeat and attention deadlines | H-10 | `SafetyCore::on_attention`, `attention_check`, `next_deadline_ns`; `AttentionReport` handling and `rearm` in safety_monitor.cpp; webcam face tracking in `dashboard/app.js` |
 
 When several rules are broken at once, the reported reason follows this
-priority: deadline (SR-5), workspace (SR-2), no-go zone (SR-9), speed
-(SR-1), acceleration (SR-8), sequence (SR-3).
+priority: deadline (SR-5), operator attention (SR-11), workspace (SR-2),
+no-go zone (SR-9), speed (SR-1), acceleration (SR-8), sequence (SR-3).
 
 ## Verification
 
-| Requirement | Unit tests (`make test`) | Property tests | Fault campaign (`make campaign`) | On QNX (pending SDP access) |
+| Requirement | Unit tests (`make test`) | Property tests | Fault campaign (`make campaign`) | On QNX 8.0 (QEMU) |
 |-------------|--------------------------|----------------|----------------------------------|-----------------------------|
 | SR-1 | `sr1_*` | every accepted move obeys the speed limit | `overspeed` | `./controller --scenario overspeed` |
 | SR-2 | `sr2_*` | position always inside the envelope | `leave_workspace`, `nan_command` | same scenarios |
@@ -61,6 +63,7 @@ priority: deadline (SR-5), workspace (SR-2), no-go zone (SR-9), speed
 | SR-8 | `sr8_*` | every accepted move obeys the acceleration limit | `reversal` | `./controller --scenario reversal` |
 | SR-9 | `sr9_*` (incl. a path that clips a zone between two legal endpoints) | no accepted path enters a zone | `nogo_intrusion` | same scenario |
 | SR-10 | `sr10_*` (limit, over limit, NaN/negative/infinite readings) | — | — | MuJoCo arm pushed into tissue: stop at the tissue edge, measured peak 10.3 N (see note) |
+| SR-11 | `sr11_*` (off by default, brief look-away allowed, too long latches, caught by timer and by request, silent sensor, late report, disabling, earliest deadline, no overwrite) | — | — | Scripted attention reports against the QNX gateway (see below) |
 | All | — | — | `rogue_ai`: random and hostile commands every cycle; 0 envelope breaches required | same scenario |
 
 Each test name starts with the requirement it verifies. The test suite was
@@ -91,3 +94,13 @@ would add (e.g. a lower speed limit inside a margin around soft tissue).
 - The force sensor reading reaches the simulator over the same WebSocket as
   the planner's targets; on a real system the sensor would be wired to the
   monitor directly, and a stale-sensor timeout would be needed.
+
+**SR-11 note (scope):** attention is measured in the browser from the
+webcam (MediaPipe face landmarks: face present, eyes open, head turned less
+than 25° and tilted less than 20°, eyes not turned far away; look-aways
+shorter than 350 ms, such as blinks, are ignored). The browser is untrusted
+like the rest of the planner side, so the monitor treats silence from the
+tracker as a fault. Monitoring is switched on and off from the dashboard;
+a real system would make it a configuration the planner cannot turn off.
+Blink rate and PERCLOS (share of time with eyes closed) are logged for
+fatigue analysis only and never control the arm.

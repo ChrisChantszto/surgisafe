@@ -29,7 +29,7 @@ that has the final say over every move.
 A remote sonographer scans a patient through a simulated robot arm. They
 steer the ultrasound probe with their mouse or with hand gestures (webcam
 hand tracking), or let an AI auto-scan. Every 10 ms the controller proposes
-one small step. A QNX process, `safety_monitor`, checks it against seven
+one small step. A QNX process, `safety_monitor`, checks it against eight
 rules before the arm may move:
 
 - deadline met;
@@ -38,7 +38,15 @@ rules before the arm may move:
 - not too fast;
 - no sudden jerk;
 - commands in order;
-- probe force at most 5 N.
+- probe force at most 5 N;
+- the operator is watching the screen.
+
+The last rule uses webcam eye and head tracking. If the operator looks away,
+the arm holds. If they don't look back within 3 s, or the tracker stops
+reporting, QNX stops the arm. Blink rate and PERCLOS (share of time with
+eyes closed) are traced to a CSV for fatigue analysis, but never control the
+arm. This is the same idea as driver monitoring in cars, applied to a
+remote surgical console.
 
 If any check fails, or if the commands simply stop arriving, the monitor
 latches a safe stop: the probe lifts and stays stopped until a human resets
@@ -89,7 +97,7 @@ approved, and reports the real contact force back to QNX.
 
 ### Accomplishments that we're proud of
 
-- 60/60 tests and 112/112 fault-scenario runs pass on QNX 8.0.
+- 70/70 tests and 112/112 fault-scenario runs pass on QNX 8.0.
 - Real QNX makes every live safety decision for a physics-simulated arm:
   force, wound, crash, rogue commands, all stopped by the QNX monitor.
 - 60 s at 100% CPU load caused zero safety stops.
@@ -109,6 +117,8 @@ approved, and reports the real contact force back to QNX.
 
 - Run on real hardware (Raspberry Pi 4 with QNX 8.0) and verify the 15 ms
   hardware deadline.
+- Validate the attention heuristic with real users, and add a dedicated
+  eye tracker wired to the monitor.
 - Wire the force sensor to the monitor directly, and authenticate the
   controller.
 - Add a supervisor that restarts a crashed gateway without restarting the
@@ -128,29 +138,60 @@ Python, JavaScript, MediaPipe, WebSocket, GitHub Actions.
 > toolchain for aarch64le and run on QNX OS 8.0 under QEMU (`make qnx-test`,
 > `make qnx-scenarios`, `make qnx-live`). The README has a table that maps
 > each QNX feature to the file, line and visible output. In the video, the
-> QNX terminal is on screen from 0:30 and prints the monitor's own
+> QNX terminal is on screen from 0:15 and prints the monitor's own
 > `SAFE_STOP` messages.
 
 ---
 
-## Video script (target 2:45, must be under 3:00)
+## Video script (about 2:50, must be under 3:00)
 
-Record with QNX in charge: QEMU running, `make qnx-live`, the dashboard at
-`localhost:8088`, and `make mujoco PORT=8088`. Layout: browser on the left,
-MuJoCo window top right, QNX terminal bottom right. Use no music, or music
-you made yourself; avoid logos you don't own. Upload to YouTube as
-**Public**.
+### Before you record
 
-| Time | On screen | Say |
+1. Close heavy apps: it makes emulator timing stalls less likely mid-take.
+2. Turn on Do Not Disturb.
+3. Start everything, each in its own terminal: `make qnx-boot`, then
+   `make qnx-live`, then `make mujoco PORT=8088`.
+4. Open Chrome at http://localhost:8088 and check the header says
+   *"decisions by QNX 8.0 safety monitor"*.
+5. Layout: Chrome on the left (about 60%), the MuJoCo window at the top
+   right, and the `make qnx-live` terminal at the bottom right, with a large
+   font (Cmd +).
+6. Do one practice run of every scene.
+
+**Recording:** press Cmd-Shift-5, choose *Record Entire Screen*, and pick
+your microphone under *Options*. Record one scene at a time and join the
+clips in iMovie. If an unexpected stop happens mid-scene (an emulator
+stall), click Operator reset and record that scene again.
+
+### Scenes
+
+| Time | Do this | Say this |
 |---|---|---|
-| 0:00–0:20 | Dashboard and arm | "A sonographer in another city scans a patient through this robot arm. The commands come from a person's hand, or from an AI, over a network. Any of those can fail." |
-| 0:20–0:40 | Terminal: `make qnx-live` output; dashboard header "decisions by QNX 8.0 safety monitor" | "So every move goes through a tiny QNX 8.0 process, the safety monitor. Every 10 milliseconds the controller asks permission with MsgSend, and QNX answers yes or stop." |
-| 0:40–1:00 | Mouse mode, then hand gestures; arm follows | "When everything is fine, the arm follows the operator smoothly. Here I'm steering with my hand through the webcam." |
-| 1:00–1:20 | Push into the pink scan site; force bar; stop; probe lifts; QNX terminal line | "The probe may touch the skin, but if it presses harder than 5 newtons, QNX stops it and the probe lifts." |
-| 1:20–1:40 | Operator reset; AI auto-scan with a bug drifts; no-go zone stop | "Now an AI scan with a bug drifts toward the surgical wound. QNX refuses the move before it gets there." |
-| 1:40–2:00 | Reset, then Crash the controller; `WATCHDOG TIMEOUT` in the QNX terminal | "If the controller crashes or the network freezes, nothing is sent at all. A QNX timer notices the silence and stops the arm by itself." |
-| 2:00–2:25 | Reset, AI auto-scan, Stress the CPU; shaded band on the chart, no stop | "Why QNX? Here I fill every CPU with busy work at low priority. The safety monitor runs at higher priority, so QNX keeps running it on time: no false stops." |
-| 2:25–2:45 | README "Where QNX is used" table, test results | "Built with the QNX SDP 8.0 toolchain, running on QNX 8.0 in QEMU: 60 tests and 112 fault runs pass on QNX. AI proposes, QNX decides." |
+| 0:00–0:15 | **AI auto-scan** running, arm moving | "This robot arm is scanning a patient with ultrasound. The person steering it is in another city, or it's an AI. Either one can be wrong. So who decides if a move is safe? In SurgiSafe-RT, QNX does." |
+| 0:15–0:35 | Point the cursor at the header, then the QNX terminal | "Every 10 milliseconds, the controller asks a small QNX 8.0 process, the safety monitor, for permission, using QNX message passing. It checks eight rules and answers *yes* or *stop*. It runs at a higher priority than anything else, and nothing moves without its reply." |
+| 0:35–0:50 | **Hand gestures (camera AI)**, steer with your finger (fall back to the mouse if tracking is shaky) | "A remote sonographer steers with hand gestures, tracked by the webcam right in the browser. The arm follows, within the limits." |
+| 0:50–1:10 | Steer into the pink scan site, watch the force bar, stop, probe lifts; point at the QNX terminal line; **Operator reset** | "The probe may touch the skin, but if it presses harder than five newtons, QNX stops it. The probe lifts, and stays stopped until a human resets it." |
+| 1:10–1:25 | **AI auto-scan with a bug** (cut the ~20 s drift down to 5 s in the edit) | "Now an AI scan with a bug drifts toward a fresh surgical wound. QNX refuses the move before the probe gets there." |
+| 1:25–1:40 | Reset, then **Crash the controller**; point at `WATCHDOG TIMEOUT: SAFE_STOP` in the terminal | "If the controller crashes, or the network freezes, nothing arrives at all. A QNX timer notices the silence and stops the arm on its own. That's the monitor's own message, here." |
+| 1:40–2:05 | Reset, tick eye tracking, AI auto-scan; look away 1 s (HOLD with countdown), look back (resumes), look away 3 s (stop) | "The operator has to be watching. When I look away, the arm holds. If I don't look back within three seconds, QNX stops it. It's the same idea as driver monitoring in a car. Blink rate and eye closure are logged for fatigue analysis, but they never control the arm." |
+| 2:05–2:30 | Reset, AI auto-scan, **Stress the CPU (60 s)**; show the shaded band, then cut to the table | "Why QNX? I'll fill every CPU with busy work at low priority. The safety monitor runs at higher priority, so QNX always runs it first. A full minute at 100% load, and not a single false stop." |
+| 2:30–2:50 | Scroll the README on GitHub: the "Where QNX is used" table and the results | "Everything is built with the QNX SDP 8.0 toolchain and runs on QNX 8.0 in QEMU. Seventy tests and a hundred and twelve fault runs pass on QNX. Our timing comes from emulation, so real hardware is our next step. AI proposes, QNX decides." |
+
+### Tips
+
+- **Show QNX on screen often:** point at the QNX terminal each time it
+  prints a `SAFE_STOP` line, and zoom in on it in iMovie (Crop, Ken Burns).
+- **Speak slowly and simply.** Reading the script is fine. Record in a quiet
+  room, close to the mic.
+- **Music:** none, or only royalty-free (iMovie's built-in soundtracks are
+  fine). Don't show logos you don't own.
+- **Title card** at the start (*"SurgiSafe-RT: QNX 8.0 safety monitor for an
+  AI-guided ultrasound robot"*), and the GitHub link in a caption at the end.
+- **Before uploading:** check the length is under 3:00, upload to YouTube as
+  **Public**, and open the link in a private window to make sure it plays.
+- **Timestamps in the Devpost description**, for example *"QNX terminal
+  visible from 0:15; watchdog stop at 1:30"*, so reviewers find the QNX
+  evidence quickly.
 
 ---
 

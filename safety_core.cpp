@@ -55,6 +55,8 @@ const char* to_string(StopReason reason) {
     case StopReason::AccelLimit: return "acceleration limit";
     case StopReason::NoGoZone: return "no-go zone";
     case StopReason::ContactForce: return "contact force";
+    case StopReason::OperatorInattentive: return "operator inattentive";
+    case StopReason::AttentionSensorSilent: return "attention sensor silent";
     }
     return "unknown";
 }
@@ -116,6 +118,8 @@ StopReason SafetyCore::check(std::uint32_t cycle, Point p,
         // heartbeat was still missed.
         return StopReason::WatchdogTimeout;
     }
+    const StopReason attention = attention_check(now_ns);
+    if (attention != StopReason::None) return attention;
     if (!inside_bounds(env_, p)) return StopReason::OutOfWorkspace;
     if (segment_hits_zone(env_, position_, p)) return StopReason::NoGoZone;
 
@@ -154,6 +158,63 @@ void SafetyCore::on_tick(std::uint64_t now_ns) {
     if (deadline_missed(now_ns)) {
         latch(StopReason::WatchdogTimeout);
     }
+    const StopReason attention = attention_check(now_ns);
+    if (attention != StopReason::None) latch(attention);
+}
+
+StopReason SafetyCore::attention_check(std::uint64_t now_ns) const {
+    if (!attention_enabled_) return StopReason::None;
+    if (now_ns > attention_report_ns_ + env_.attention_report_timeout_ns) {
+        return StopReason::AttentionSensorSilent;
+    }
+    if (now_ns > attentive_since_ns_ + env_.attention_limit_ns) {
+        return StopReason::OperatorInattentive;
+    }
+    return StopReason::None;
+}
+
+void SafetyCore::on_attention(bool enabled, bool attentive,
+                              std::uint64_t now_ns) {
+    if (stopped()) return;
+    if (!enabled) {
+        attention_enabled_ = false;
+        attentive_ = false;
+        return;
+    }
+    if (!attention_enabled_) {
+        // Monitoring starts now; the operator gets a full window.
+        attention_enabled_ = true;
+        attention_report_ns_ = now_ns;
+        attentive_since_ns_ = now_ns;
+    } else {
+        // A late report does not excuse the silence before it.
+        const StopReason before = attention_check(now_ns);
+        if (before != StopReason::None) {
+            latch(before);
+            return;
+        }
+    }
+    attention_report_ns_ = now_ns;
+    attentive_ = attentive;
+    if (attentive) attentive_since_ns_ = now_ns;
+}
+
+std::uint64_t SafetyCore::inattentive_ns(std::uint64_t now_ns) const {
+    if (!attention_enabled_ || attentive_ || now_ns < attentive_since_ns_) {
+        return 0;
+    }
+    return now_ns - attentive_since_ns_;
+}
+
+std::uint64_t SafetyCore::next_deadline_ns() const {
+    std::uint64_t next = UINT64_MAX;
+    if (armed_) next = deadline_ns_;
+    if (attention_enabled_) {
+        next = std::min(next, attention_report_ns_ +
+                                  env_.attention_report_timeout_ns);
+        next = std::min(next, attentive_since_ns_ + env_.attention_limit_ns);
+    }
+    return next;
 }
 
 void SafetyCore::on_fault() {

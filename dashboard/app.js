@@ -80,6 +80,10 @@ function onState(s) {
       ? ` (${s.silence_ms.toFixed(1)} ms of silence)` : '';
     const why = REASON_TEXT[s.reason] ? ` ${REASON_TEXT[s.reason]}.` : '';
     setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${extra}.${why} Probe lifted; motion latched off until operator reset.`);
+  } else if (s.att_on && !s.att_ok) {
+    const limit = (env && env.attention_limit_ms) || 3000;
+    setStatus('hold', 'HOLD: operator looking away',
+      `The arm holds until the operator looks back. Safe stop in ${Math.max(0, (limit - s.away_ms) / 1000).toFixed(1)} s.`);
   } else if (s.controller === 'frozen' || s.controller === 'killed') {
     setStatus('hold', 'Controller silent', `Controller ${s.controller}; watchdog counting down…`);
   } else if (s.holding) {
@@ -111,6 +115,8 @@ const REASON_TEXT = {
   'acceleration limit': 'A command asked for a sudden, jerky change of motion',
   'out of workspace': 'A command pointed outside the patient area',
   'invalid sequence': 'Commands arrived out of order (replayed or skipped)',
+  'operator inattentive': 'The operator looked away from the screen for too long',
+  'attention sensor silent': 'The eye-tracking sensor stopped reporting (camera or page frozen)',
 };
 
 // Freeze long enough to pass the watchdog deadline (15 ms on hardware,
@@ -302,88 +308,373 @@ function autopilotTarget(drift) {
   return { x: cx + r * Math.cos(w * t), y: cy + r * Math.sin(w * t) };
 }
 
-// ------------------------------------------------- planner: hand tracking
+// ------------------------------------- camera: hand tracking + attention
 
-// Google MediaPipe hand landmarker, running locally in the browser. Video
-// frames never leave this machine; the model files are fetched once.
+// Google MediaPipe, running locally in the browser. Video frames never leave
+// this machine; the model files are fetched once from a CDN.
+//  - Hand landmarker: the index fingertip is the planner target (Hand mode).
+//  - Face landmarker: eye and head pose for operator attention (SR-11).
+// Both share one camera stream and one frame loop.
 const MP_VERSION = '0.10.14';
 const MP_BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
-const MP_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
-let landmarker = null;
+let visionPromise = null;
+let handLandmarker = null;
+let faceLandmarker = null;
 let stream = null;
 let handTarget = null;
 let lastVideoTime = -1;
+let frameLoopRunning = false;
 
-async function startHand() {
-  const msg = $('camera-msg');
-  $('camera').hidden = false;
-  try {
-    msg.textContent = 'Loading hand-tracking model…';
-    if (!landmarker) {
+function loadVision() {
+  if (!visionPromise) {
+    visionPromise = (async () => {
       const vision = await import(`${MP_BASE}/vision_bundle.mjs`);
       const files = await vision.FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
-      landmarker = await vision.HandLandmarker.createFromOptions(files, {
-        baseOptions: { modelAssetPath: MP_MODEL, delegate: 'GPU' },
-        runningMode: 'VIDEO',
-        numHands: 1,
-      });
-    }
-    msg.textContent = 'Allow camera access…';
+      return { vision, files };
+    })();
+  }
+  return visionPromise;
+}
+
+function cameraMsg(text) { $('camera-msg').textContent = text; }
+
+async function ensureCamera() {
+  $('camera').hidden = false;
+  if (!stream) {
+    cameraMsg('Allow camera access…');
     stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
     const video = $('video');
     video.srcObject = stream;
     await video.play();
-    msg.textContent = 'Show one hand; your index fingertip is the target';
-    trackHand();
+  }
+  if (!frameLoopRunning) {
+    frameLoopRunning = true;
+    requestAnimationFrame(frameLoop);
+  }
+}
+
+// Stops the camera once neither hand tracking nor attention needs it.
+function releaseCamera() {
+  if (mode === 'hand' || attention.on) return;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null;
+  $('camera').hidden = true;
+}
+
+async function startHand() {
+  try {
+    cameraMsg('Loading hand-tracking model…');
+    if (!handLandmarker) {
+      const { vision, files } = await loadVision();
+      handLandmarker = await vision.HandLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: HAND_MODEL, delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numHands: 1,
+      });
+    }
+    await ensureCamera();
+    cameraMsg('Show one hand; your index fingertip is the target');
   } catch (err) {
-    msg.textContent = `Hand tracking unavailable: ${err.message || err}. Try Mouse mode.`;
+    cameraMsg(`Hand tracking unavailable: ${err.message || err}. Try Mouse mode.`);
   }
 }
 
 function stopHand() {
-  if (stream) stream.getTracks().forEach((t) => t.stop());
-  stream = null;
   handTarget = null;
-  $('camera').hidden = true;
+  releaseCamera();
 }
 
-function trackHand() {
-  if (mode !== 'hand' || !stream) return;
+function frameLoop() {
+  if (!stream) { frameLoopRunning = false; return; }
   const video = $('video');
   const overlay = $('overlay');
   const octx = overlay.getContext('2d');
   if (video.currentTime !== lastVideoTime && video.readyState >= 2) {
     lastVideoTime = video.currentTime;
-    const res = landmarker.detectForVideo(video, performance.now());
+    const t = performance.now();
     octx.clearRect(0, 0, overlay.width, overlay.height);
-    if (res.landmarks && res.landmarks.length) {
-      const lm = res.landmarks[0];
-      for (const p of lm) {
-        octx.fillStyle = 'rgba(90, 169, 230, 0.8)';
-        octx.fillRect(p.x * overlay.width - 2, p.y * overlay.height - 2, 4, 4);
-      }
-      const tip = lm[8];  // Index fingertip.
-      octx.beginPath();
-      octx.arc(tip.x * overlay.width, tip.y * overlay.height, 7, 0, Math.PI * 2);
-      octx.strokeStyle = '#2fb38a';
-      octx.lineWidth = 3;
-      octx.stroke();
-      // Mirror horizontally, and use the central 80% of the frame so the
-      // whole workspace is reachable without leaving the camera's view.
-      const u = Math.min(1, Math.max(0, ((1 - tip.x) - 0.1) / 0.8));
-      const v = Math.min(1, Math.max(0, ((1 - tip.y) - 0.1) / 0.8));
-      handTarget = {
-        x: env.min_x + u * (env.max_x - env.min_x),
-        y: env.min_y + v * (env.max_y - env.min_y),
-      };
-      $('camera-msg').textContent = '';
-    } else {
-      handTarget = null;  // No hand: stop sending, controller will hold.
-      $('camera-msg').textContent = 'No hand detected: holding';
-    }
+    if (mode === 'hand' && handLandmarker) trackHand(video, octx, overlay, t);
+    if (attention.on && faceLandmarker) trackFace(video, octx, overlay, t);
   }
-  requestAnimationFrame(trackHand);
+  requestAnimationFrame(frameLoop);
+}
+
+function trackHand(video, octx, overlay, t) {
+  const res = handLandmarker.detectForVideo(video, t);
+  if (res.landmarks && res.landmarks.length) {
+    const lm = res.landmarks[0];
+    for (const p of lm) {
+      octx.fillStyle = 'rgba(90, 169, 230, 0.8)';
+      octx.fillRect(p.x * overlay.width - 2, p.y * overlay.height - 2, 4, 4);
+    }
+    const tip = lm[8];  // Index fingertip.
+    octx.beginPath();
+    octx.arc(tip.x * overlay.width, tip.y * overlay.height, 7, 0, Math.PI * 2);
+    octx.strokeStyle = '#2fb38a';
+    octx.lineWidth = 3;
+    octx.stroke();
+    // Mirror horizontally, and use the central 80% of the frame so the
+    // whole workspace is reachable without leaving the camera's view.
+    const u = Math.min(1, Math.max(0, ((1 - tip.x) - 0.1) / 0.8));
+    const v = Math.min(1, Math.max(0, ((1 - tip.y) - 0.1) / 0.8));
+    handTarget = {
+      x: env.min_x + u * (env.max_x - env.min_x),
+      y: env.min_y + v * (env.max_y - env.min_y),
+    };
+    if (!attention.on) cameraMsg('');
+  } else {
+    handTarget = null;  // No hand: stop sending, controller will hold.
+    if (!attention.on) cameraMsg('No hand detected: holding');
+  }
+}
+
+// ---------------------------------------- operator attention (SR-11)
+
+// The browser measures attention; the safety monitor enforces it. While the
+// operator looks away the planner stops sending targets, so the arm holds;
+// if they do not look back within the monitor's limit (3 s), or this page
+// stops reporting (500 ms), the monitor latches a safe stop.
+//
+// "Attentive" = a face is in view, eyes open, head turned less than
+// ATT_MAX_YAW / ATT_MAX_PITCH degrees, and eyes not turned far away.
+// Short blinks are ignored (ATT_DEBOUNCE_MS). Fatigue measures (blink rate,
+// PERCLOS) are only displayed and logged; they never control the arm.
+const ATT_MAX_YAW = 25;          // degrees
+const ATT_MAX_PITCH = 20;        // degrees
+const ATT_EYES_CLOSED = 0.5;     // blendshape score
+const ATT_GAZE_AWAY = 0.7;       // blendshape score
+const ATT_DEBOUNCE_MS = 350;     // look-away shorter than this is ignored
+const ATT_STALE_MS = 300;        // no face result for this long = not attentive
+const ATT_REPORT_MS = 100;       // report to the monitor 10 times a second
+const FATIGUE_WINDOW_MS = 60000; // blink rate and PERCLOS over the last 60 s
+const LOG_MAX_ROWS = 36000;      // one hour at 10 Hz
+
+const attention = {
+  on: false,            // Monitoring requested by the operator.
+  ready: false,         // Face model loaded and frames arriving.
+  attentive: false,     // Debounced decision sent to the monitor.
+  raw: false,           // This frame's decision.
+  why: 'starting',      // Why not attentive.
+  lastResultAt: 0,      // performance.now() of the last face result.
+  lastRawTrueAt: 0,
+  yaw: 0, pitch: 0, blink: 0, gaze: 0, face: false,
+  eyesClosed: false,
+  closedSince: 0,
+  samples: [],          // { t, closed } for PERCLOS.
+  blinks: [],           // timestamps of completed blinks.
+  awayEvents: 0,
+  log: [],
+};
+
+async function startAttention() {
+  attention.on = true;
+  attention.ready = false;
+  $('att-toggle').checked = true;
+  renderAttention();
+  try {
+    cameraMsg('Loading face-tracking model…');
+    if (!faceLandmarker) {
+      const { vision, files } = await loadVision();
+      faceLandmarker = await vision.FaceLandmarker.createFromOptions(files, {
+        baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true,
+      });
+    }
+    await ensureCamera();
+    if (!attention.on) return;  // Switched off while loading.
+    attention.ready = true;
+    attention.lastResultAt = performance.now();
+    cameraMsg('');
+    log('info', 'Attention tracking started: look at the screen to move the arm');
+  } catch (err) {
+    attention.on = false;
+    $('att-toggle').checked = false;
+    cameraMsg(`Face tracking unavailable: ${err.message || err}`);
+    send({ cmd: 'attention', enabled: false, attentive: false });
+    renderAttention();
+  }
+}
+
+function stopAttention() {
+  attention.on = false;
+  attention.ready = false;
+  attention.attentive = false;
+  $('att-toggle').checked = false;
+  send({ cmd: 'attention', enabled: false, attentive: false });
+  releaseCamera();
+  renderAttention();
+}
+
+function score(shapes, name) {
+  const c = shapes.find((s) => s.categoryName === name);
+  return c ? c.score : 0;
+}
+
+function trackFace(video, octx, overlay, t) {
+  const res = faceLandmarker.detectForVideo(video, t);
+  attention.lastResultAt = t;
+  const face = !!(res.faceLandmarks && res.faceLandmarks.length);
+  attention.face = face;
+  if (!face) {
+    attention.raw = false;
+    attention.why = 'no face in view';
+    noteEyes(t, false);
+    return;
+  }
+  const lm = res.faceLandmarks[0];
+  // Irises (landmarks 468-477) and the eye outline, for feedback.
+  octx.fillStyle = 'rgba(240, 163, 58, 0.9)';
+  for (let i = 468; i < Math.min(478, lm.length); i++) {
+    octx.fillRect(lm[i].x * overlay.width - 1.5, lm[i].y * overlay.height - 1.5, 3, 3);
+  }
+
+  const shapes = (res.faceBlendshapes && res.faceBlendshapes[0])
+    ? res.faceBlendshapes[0].categories : [];
+  const blink = (score(shapes, 'eyeBlinkLeft') + score(shapes, 'eyeBlinkRight')) / 2;
+  const gaze = Math.max(
+    score(shapes, 'eyeLookOutLeft'), score(shapes, 'eyeLookInLeft'),
+    score(shapes, 'eyeLookOutRight'), score(shapes, 'eyeLookInRight'),
+    score(shapes, 'eyeLookUpLeft'), score(shapes, 'eyeLookUpRight'));
+
+  // Head pose from the 4x4 facial transformation matrix (column-major).
+  let yaw = 0, pitch = 0;
+  const m = res.facialTransformationMatrixes && res.facialTransformationMatrixes[0];
+  if (m && m.data) {
+    const d = m.data;
+    yaw = Math.asin(Math.max(-1, Math.min(1, -d[2]))) * 180 / Math.PI;
+    pitch = Math.atan2(d[6], d[10]) * 180 / Math.PI;
+  }
+  attention.yaw = yaw;
+  attention.pitch = pitch;
+  attention.blink = blink;
+  attention.gaze = gaze;
+
+  const closed = blink > ATT_EYES_CLOSED;
+  noteEyes(t, closed);
+  if (closed) attention.why = 'eyes closed';
+  else if (Math.abs(yaw) > ATT_MAX_YAW) attention.why = 'head turned away';
+  else if (Math.abs(pitch) > ATT_MAX_PITCH) attention.why = 'head tilted away';
+  else if (gaze > ATT_GAZE_AWAY) attention.why = 'eyes looking away';
+  else attention.why = '';
+  attention.raw = attention.why === '';
+}
+
+// Blink and PERCLOS bookkeeping (fatigue trace only).
+function noteEyes(t, closed) {
+  if (closed && !attention.eyesClosed) attention.closedSince = t;
+  if (!closed && attention.eyesClosed && t - attention.closedSince < 400) {
+    attention.blinks.push(t);  // A short closure is a blink.
+  }
+  attention.eyesClosed = closed;
+  attention.samples.push({ t, closed });
+  const from = t - FATIGUE_WINDOW_MS;
+  while (attention.samples.length && attention.samples[0].t < from) attention.samples.shift();
+  while (attention.blinks.length && attention.blinks[0] < from) attention.blinks.shift();
+}
+
+function updateAttentive(now) {
+  if (attention.raw && now - attention.lastResultAt < ATT_STALE_MS) {
+    attention.lastRawTrueAt = now;
+  }
+  const was = attention.attentive;
+  attention.attentive = attention.ready &&
+    now - attention.lastResultAt < ATT_STALE_MS &&
+    now - attention.lastRawTrueAt < ATT_DEBOUNCE_MS;
+  if (attention.ready && now - attention.lastResultAt >= ATT_STALE_MS) {
+    attention.why = 'camera frames stopped';
+  }
+  if (was && !attention.attentive) {
+    attention.awayEvents++;
+    log('fault', `Operator looked away (${attention.why}): arm holding`);
+  } else if (!was && attention.attentive && attention.awayEvents) {
+    log('info', 'Operator watching again');
+  }
+}
+
+// Reports to the safety monitor and appends to the trace log.
+setInterval(() => {
+  if (!attention.on || !attention.ready) return;
+  const now = performance.now();
+  updateAttentive(now);
+  send({ cmd: 'attention', enabled: true, attentive: attention.attentive });
+  appendLog(now);
+  renderAttention();
+}, ATT_REPORT_MS);
+
+function fatigue() {
+  const n = attention.samples.length;
+  const closed = attention.samples.filter((s) => s.closed).length;
+  const span = n ? Math.max(1, attention.samples[n - 1].t - attention.samples[0].t) : 1;
+  return {
+    perclos: n ? (100 * closed) / n : 0,
+    blinksPerMin: (attention.blinks.length * 60000) / Math.max(span, 10000),
+  };
+}
+
+function appendLog(now) {
+  const f = fatigue();
+  attention.log.push([
+    new Date().toISOString(), Math.round(now),
+    attention.face ? 1 : 0, attention.raw ? 1 : 0, attention.attentive ? 1 : 0,
+    attention.why || 'ok',
+    attention.yaw.toFixed(1), attention.pitch.toFixed(1),
+    attention.blink.toFixed(2), attention.gaze.toFixed(2),
+    f.blinksPerMin.toFixed(1), f.perclos.toFixed(1),
+    state && state.att_ok ? 1 : 0, state ? Math.round(state.away_ms || 0) : '',
+    state && state.stopped ? 1 : 0, state ? state.reason : '',
+  ]);
+  if (attention.log.length > LOG_MAX_ROWS) attention.log.shift();
+}
+
+function downloadAttentionLog() {
+  const header = 'time_utc,t_ms,face,attentive_frame,attentive,why,head_yaw_deg,' +
+    'head_pitch_deg,eye_closure,gaze_away,blinks_per_min,perclos_pct,' +
+    'monitor_attentive,monitor_away_ms,stopped,stop_reason';
+  const rows = attention.log.map((r) => r.map((v) =>
+    (typeof v === 'string' && /[",]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)).join(','));
+  const blob = new Blob([[header, ...rows].join('\n') + '\n'], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `surgisafe-attention-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function renderAttention() {
+  const st = $('att-state');
+  const fill = $('att-fill');
+  const limit = (env && env.attention_limit_ms) || 3000;
+  const s = state || {};
+  if (!attention.on) {
+    st.textContent = 'Off';
+    st.className = 'att-state';
+    fill.style.width = '0%';
+  } else if (!attention.ready) {
+    st.textContent = 'Starting camera and face model…';
+    st.className = 'att-state';
+  } else if (attention.attentive) {
+    st.textContent = 'Watching the screen';
+    st.className = 'att-state ok';
+    fill.style.width = '0%';
+  } else {
+    const away = s.att_on ? s.away_ms || 0 : 0;
+    st.textContent = `Looking away: ${attention.why || 'not detected'}` +
+      (s.att_on && !s.stopped ? ` · stop in ${Math.max(0, (limit - away) / 1000).toFixed(1)} s` : '');
+    st.className = 'att-state away';
+    fill.style.width = `${Math.min(100, (100 * away) / limit)}%`;
+  }
+  const f = fatigue();
+  $('att-yaw').textContent = attention.ready ? `${attention.yaw.toFixed(0)}° / ${attention.pitch.toFixed(0)}°` : '–';
+  $('att-blinks').textContent = attention.ready ? f.blinksPerMin.toFixed(0) : '–';
+  $('att-perclos').textContent = attention.ready ? `${f.perclos.toFixed(0)}%` : '–';
+  $('att-away').textContent = attention.awayEvents;
+  $('att-download').disabled = attention.log.length === 0;
 }
 
 // --------------------------------------------------- planner send loop
@@ -391,8 +682,11 @@ function trackHand() {
 // Targets are sent at about 30 Hz. If the planner has nothing to say (mouse
 // outside the canvas, no hand in view) it sends nothing, and the controller
 // brakes and holds after 250 ms.
+// With attention monitoring on, nothing is sent while the operator looks
+// away, so the arm holds (the monitor stops it if they do not look back).
 setInterval(() => {
   if (!env) return;
+  if (attention.on && !attention.attentive) return;
   if (mode === 'mouse') sendTarget(mouseTarget);
   else if (mode === 'hand') sendTarget(handTarget);
   else if (mode === 'auto') sendTarget(autopilotTarget(false));
@@ -429,6 +723,11 @@ document.querySelectorAll('[data-fault]').forEach((b) => {
     if (f === 'rogue') send({ cmd: 'rogue', on: true });
   });
 });
+
+$('att-toggle').addEventListener('change', (e) => {
+  if (e.target.checked) startAttention(); else stopAttention();
+});
+$('att-download').addEventListener('click', downloadAttentionLog);
 
 $('reset').addEventListener('click', () => {
   send({ cmd: 'reset' });

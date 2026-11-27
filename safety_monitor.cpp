@@ -26,14 +26,20 @@ union ReceiveBuffer {
     MoveRequest request;
     ForceReport force;
     SimpleRequest simple;
+    AttentionReport attention;
 };
 
-MonitorStatus status_of(const SafetyCore& core) {
+MonitorStatus status_of(const SafetyCore& core, std::uint64_t now_ns) {
+    const std::uint32_t attention =
+        (core.attention_enabled() ? kAttentionEnabled : 0u) |
+        (core.operator_attentive() ? kAttentionAttentive : 0u);
     return MonitorStatus{core.stopped() ? 1 : 0,
                          static_cast<std::int32_t>(core.stop_reason()),
                          core.position().x, core.position().y,
                          core.last_force(), core.expected_cycle(),
-                         core.armed() ? 1u : 0u};
+                         core.armed() ? 1u : 0u, attention,
+                         static_cast<std::uint32_t>(
+                             core.inattentive_ns(now_ns) / 1000000ULL)};
 }
 
 std::uint64_t monotonic_now_ns() {
@@ -131,6 +137,20 @@ int main(int argc, char** argv) {
                 profile->name, profile->deadline_ns / 1e6);
     std::fflush(stdout);
 
+    // Keeps the timer aimed at the earliest active deadline (heartbeat or
+    // operator attention). Called after every event that can move one.
+    auto rearm = [&] {
+        if (core.timer_should_run()) {
+            if (!watchdog.arm_at(core.next_deadline_ns())) core.on_fault();
+        }
+        if (!core.timer_should_run()) watchdog.disarm();
+    };
+    auto report_new_stop = [&](bool was_stopped) {
+        if (!was_stopped && core.stopped()) {
+            std::printf("%s: SAFE_STOP\n", to_string(core.stop_reason()));
+        }
+    };
+
     while (true) {
         ReceiveBuffer message{};
         struct _msg_info info{};
@@ -152,9 +172,14 @@ int main(int argc, char** argv) {
                 const bool was_stopped = core.stopped();
                 core.on_tick(now);
                 if (!was_stopped && core.stopped()) {
-                    std::puts("WATCHDOG TIMEOUT: SAFE_STOP");
+                    if (core.stop_reason() == StopReason::WatchdogTimeout) {
+                        std::puts("WATCHDOG TIMEOUT: SAFE_STOP");
+                    } else {
+                        report_new_stop(false);
+                    }
                     std::fflush(stdout);
                 }
+                rearm();
             } else if (message.pulse.code == _PULSE_CODE_DISCONNECT) {
                 ConnectDetach(message.pulse.scoid);
             }
@@ -167,12 +192,15 @@ int main(int argc, char** argv) {
             MsgReply(rcvid, EOK, nullptr, 0);
             continue;
         }
-        // Gateway messages: force sensor, status, operator reset.
+        // Gateway messages: force sensor, status, operator reset,
+        // operator attention.
         if (message.type == kForceReport || message.type == kStatusQuery ||
-            message.type == kResetRequest) {
+            message.type == kResetRequest ||
+            message.type == kAttentionReport) {
             const auto want = static_cast<decltype(info.srcmsglen)>(
-                message.type == kForceReport ? sizeof(ForceReport)
-                                             : sizeof(SimpleRequest));
+                message.type == kForceReport       ? sizeof(ForceReport)
+                : message.type == kAttentionReport ? sizeof(AttentionReport)
+                                                   : sizeof(SimpleRequest));
             if (info.srcmsglen != want) {
                 MsgError(rcvid, EBADMSG);
                 continue;
@@ -181,18 +209,35 @@ int main(int argc, char** argv) {
             if (message.type == kForceReport) {
                 core.on_force(message.force.newtons);
                 if (!was_stopped && core.stopped()) {
-                    watchdog.disarm();
                     std::printf("CONTACT FORCE %.2f N: SAFE_STOP\n",
                                 message.force.newtons);
                 }
-            } else if (message.type == kResetRequest && was_stopped) {
-                // Operator reset: a fresh core at the current position;
-                // the watchdog re-arms with the next accepted move.
-                core = SafetyCore(core.envelope(), core.position());
-                watchdog.disarm();
-                std::puts("OPERATOR RESET: motion re-enabled");
+            } else if (message.type == kResetRequest) {
+                if (was_stopped) {
+                    // Operator reset: a fresh core at the current position;
+                    // the watchdog re-arms with the next accepted move.
+                    core = SafetyCore(core.envelope(), core.position());
+                    std::puts("OPERATOR RESET: motion re-enabled");
+                }
+            } else {
+                // Status query or attention report: also re-check every
+                // deadline, so a missed one is caught here too.
+                core.on_tick(now);
+                if (message.type == kAttentionReport) {
+                    const AttentionReport& a = message.attention;
+                    const bool was_attentive = core.operator_attentive();
+                    core.on_attention(a.enabled != 0, a.attentive != 0, now);
+                    if (core.attention_enabled() && !core.stopped() &&
+                        was_attentive != core.operator_attentive()) {
+                        std::puts(core.operator_attentive()
+                                      ? "OPERATOR ATTENTIVE"
+                                      : "OPERATOR LOOKED AWAY: holding");
+                    }
+                }
+                report_new_stop(was_stopped);
             }
-            const MonitorStatus st = status_of(core);
+            rearm();
+            const MonitorStatus st = status_of(core, now);
             MsgReply(rcvid, EOK, &st, sizeof(st));
             std::fflush(stdout);
             continue;
@@ -215,13 +260,8 @@ int main(int argc, char** argv) {
 
         // Re-arm before replying, so the controller's next cycle is always
         // covered by the new deadline.
-        if (core.watchdog_should_run() && !watchdog.arm_at(core.deadline_ns())) {
-            core.on_fault();
-        }
-        if (!was_stopped && core.stopped()) {
-            watchdog.disarm();
-            std::printf("%s: SAFE_STOP\n", to_string(core.stop_reason()));
-        }
+        rearm();
+        report_new_stop(was_stopped);
 
         // If arming failed just now, the move above was already committed
         // to the virtual position but the controller is told to stop.

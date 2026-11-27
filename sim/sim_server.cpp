@@ -147,6 +147,18 @@ int main(int argc, char** argv) {
                           "SAFE_STOP: watchdog timeout, %.2f ms after the "
                           "last heartbeat",
                           sim.last_silence_ms);
+        } else if (sim.core->stop_reason() ==
+                   StopReason::OperatorInattentive) {
+            std::snprintf(text, sizeof text,
+                          "SAFE_STOP: operator looked away for more than "
+                          "%.1f s",
+                          sim.env.attention_limit_ns / 1e9);
+        } else if (sim.core->stop_reason() ==
+                   StopReason::AttentionSensorSilent) {
+            std::snprintf(text, sizeof text,
+                          "SAFE_STOP: attention sensor silent for more than "
+                          "%.0f ms",
+                          sim.env.attention_report_timeout_ns / 1e6);
         } else if (sim.core->stop_reason() == StopReason::ContactForce) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP: contact force %.2f N (limit %.1f N)",
@@ -197,6 +209,24 @@ int main(int argc, char** argv) {
             if (json_number(msg, "n", n)) {
                 const bool was_stopped = sim.core->stopped();
                 sim.core->on_force(n);
+                if (!was_stopped && sim.core->stopped()) {
+                    report_stop(now, last_cycle);
+                }
+            }
+        } else if (cmd == "attention") {
+            // Eye/face tracking from the dashboard (rule SR-11).
+            bool enabled = false, attentive = false;
+            if (json_bool(msg, "enabled", enabled) &&
+                json_bool(msg, "attentive", attentive)) {
+                const bool was_stopped = sim.core->stopped();
+                const bool was_on = sim.core->attention_enabled();
+                sim.core->on_attention(enabled, attentive, now);
+                if (was_on != sim.core->attention_enabled() &&
+                    !sim.core->stopped()) {
+                    notify("info", sim.core->attention_enabled()
+                                       ? "Operator attention monitoring ON"
+                                       : "Operator attention monitoring OFF");
+                }
                 if (!was_stopped && sim.core->stopped()) {
                     report_stop(now, last_cycle);
                 }
@@ -284,6 +314,9 @@ int main(int argc, char** argv) {
         t.stress_low_prio = stress.low_priority();
         t.stress_mops = stress.work_rate(now);
         t.stress_left_s = stress.seconds_left(now);
+        t.attention_enabled = sim.core->attention_enabled();
+        t.attentive = sim.core->operator_attentive();
+        t.inattentive_ms = sim.core->inattentive_ns(now) / 1e6;
         server.send_text(state_json(t));
     }
     std::printf("Simulator stopped\n");

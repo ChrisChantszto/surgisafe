@@ -63,6 +63,21 @@
       </div>
     </div>
 
+    <div class="card att">
+      <h2>Operator attention (eye tracking)</h2>
+      <label class="att-switch"><input type="checkbox" id="att-toggle"> The arm may move only while the operator watches the screen</label>
+      <div id="att-state" class="att-state">Off</div>
+      <div class="att-bar" title="Time looking away, up to the limit"><div id="att-fill"></div></div>
+      <div class="att-stats">
+        <div><span id="att-yaw">&ndash;</span><label>Head turn / tilt</label></div>
+        <div><span id="att-blinks">&ndash;</span><label>Blinks per min</label></div>
+        <div><span id="att-perclos">&ndash;</span><label>Eyes closed (PERCLOS)</label></div>
+        <div><span id="att-away">0</span><label>Look-aways</label></div>
+      </div>
+      <button id="att-download" disabled>Download attention log (CSV)</button>
+      <p class="hint">Uses the webcam and runs in this browser; video never leaves your computer. Looking away holds the arm; looking away for over 3 s, or the tracker going silent, makes the QNX monitor stop it. Blink rate and PERCLOS are logged for fatigue analysis only, they never control the arm.</p>
+    </div>
+
     <div class="card">
       <h2>Inject a fault</h2>
       <div class="buttons">

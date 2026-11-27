@@ -26,7 +26,8 @@ PROFILES = {
 ENVELOPE = {"min": 0.0, "max": 8.0, "zones": [{"x": 5.0, "y": 5.0, "r": 1.0}]}
 REASONS = {0: "accepted", 1: "watchdog timeout", 2: "out of workspace",
            3: "invalid sequence", 4: "monitor fault", 5: "speed limit",
-           6: "acceleration limit", 7: "no-go zone"}
+           6: "acceleration limit", 7: "no-go zone", 8: "contact force",
+           9: "operator inattentive", 10: "attention sensor silent"}
 
 
 def load(results_dir):

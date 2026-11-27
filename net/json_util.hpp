@@ -75,11 +75,13 @@ inline std::string envelope_json(const Envelope& env, std::uint64_t period_ns,
                   "\"max_x\":%.4f,\"min_y\":%.4f,\"max_y\":%.4f,"
                   "\"max_step\":%.4f,\"max_step_change\":%.4f,"
                   "\"timeout_ms\":%.3f,\"period_ms\":%.3f,\"max_force\":%.3f,"
+                  "\"attention_limit_ms\":%.0f,\"attention_timeout_ms\":%.0f,"
                   "\"zones\":[",
                   source, env.min_x, env.max_x, env.min_y, env.max_y,
                   env.max_step, env.max_step_change,
                   env.watchdog_timeout_ns / 1e6, period_ns / 1e6,
-                  env.max_contact_force_n);
+                  env.max_contact_force_n, env.attention_limit_ns / 1e6,
+                  env.attention_report_timeout_ns / 1e6);
     return std::string(buf) + zones + "]}";
 }
 
@@ -117,6 +119,10 @@ struct Telemetry {
     bool stress_low_prio = false;
     double stress_mops = 0.0;  // Work done by the load, M iterations/s.
     double stress_left_s = 0.0;
+    // Operator attention as the safety monitor sees it (SR-11).
+    bool attention_enabled = false;
+    bool attentive = false;
+    double inattentive_ms = 0.0;
 };
 
 inline std::string state_json(const Telemetry& t) {
@@ -130,7 +136,8 @@ inline std::string state_json(const Telemetry& t) {
         "\"stops\":%llu,\"silence_ms\":%.3f,\"force\":%.3f,"
         "\"decide_us\":%.1f,\"late_us\":%.1f,\"stress\":%s,"
         "\"stress_threads\":%d,\"stress_low_prio\":%s,"
-        "\"stress_mops\":%.1f,\"stress_left\":%.1f}",
+        "\"stress_mops\":%.1f,\"stress_left\":%.1f,"
+        "\"att_on\":%s,\"att_ok\":%s,\"away_ms\":%.0f}",
         t.cycle, t.position.x, t.position.y, t.velocity.x, t.velocity.y,
         t.target.x, t.target.y, t.has_target ? "true" : "false",
         t.stopped ? "true" : "false", to_string(t.reason),
@@ -138,7 +145,9 @@ inline std::string state_json(const Telemetry& t) {
         to_string(t.controller), static_cast<unsigned long long>(t.accepted),
         static_cast<unsigned long long>(t.stops), t.silence_ms, t.force,
         t.decide_us, t.late_us, t.stress ? "true" : "false", t.stress_threads,
-        t.stress_low_prio ? "true" : "false", t.stress_mops, t.stress_left_s);
+        t.stress_low_prio ? "true" : "false", t.stress_mops, t.stress_left_s,
+        t.attention_enabled ? "true" : "false", t.attentive ? "true" : "false",
+        t.inattentive_ms);
     return buf;
 }
 

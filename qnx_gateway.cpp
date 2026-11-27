@@ -10,6 +10,8 @@
 //     sends it to safety_monitor with MsgSend; the monitor approves or stops;
 //   - force readings from the MuJoCo arm go to the monitor (ForceReport);
 //   - operator reset goes to the monitor (ResetRequest);
+//   - the dashboard's eye/face tracking goes to the monitor as
+//     AttentionReport messages (rule SR-11);
 //   - when it is not sending moves (stopped, frozen, crashed) it asks the
 //     monitor for its status each cycle, so the monitor's own watchdog
 //     (a QNX timer pulse) is what detects a silent controller.
@@ -60,6 +62,9 @@ struct MonitorView {
     Point position{0, 0};
     Point velocity{0, 0};
     double force = 0.0;
+    bool attention_enabled = false;
+    bool attentive = false;
+    double inattentive_ms = 0.0;
 };
 
 class MonitorLink {
@@ -88,6 +93,14 @@ public:
         return reply(&req, sizeof req, v);
     }
 
+    bool attention(bool enabled, bool attentive, MonitorView& v) {
+        const AttentionReport req{kAttentionReport, 0,
+                                  static_cast<std::uint8_t>(enabled ? 1 : 0),
+                                  static_cast<std::uint8_t>(attentive ? 1 : 0),
+                                  0};
+        return reply(&req, sizeof req, v);
+    }
+
     bool force(double newtons, MonitorView& v) {
         const ForceReport req{kForceReport, 0, 0, newtons};
         return reply(&req, sizeof req, v);
@@ -104,6 +117,9 @@ private:
         v.reason = static_cast<StopReason>(st.reason);
         v.position = Point{st.x, st.y};
         v.force = st.last_force;
+        v.attention_enabled = (st.attention & kAttentionEnabled) != 0;
+        v.attentive = (st.attention & kAttentionAttentive) != 0;
+        v.inattentive_ms = st.inattentive_ms;
         if (v.stopped) v.velocity = Point{0, 0};
         return true;
     }
@@ -195,6 +211,16 @@ int main(int argc, char** argv) {
                           "SAFE_STOP by QNX safety_monitor: watchdog timeout "
                           "(seen %.1f ms after the last approved move)",
                           last_silence_ms);
+        } else if (view.reason == StopReason::OperatorInattentive) {
+            std::snprintf(text, sizeof text,
+                          "SAFE_STOP by QNX safety_monitor: operator looked "
+                          "away for more than %.1f s",
+                          env.attention_limit_ns / 1e9);
+        } else if (view.reason == StopReason::AttentionSensorSilent) {
+            std::snprintf(text, sizeof text,
+                          "SAFE_STOP by QNX safety_monitor: attention sensor "
+                          "silent for more than %.0f ms",
+                          env.attention_report_timeout_ns / 1e6);
         } else if (view.reason == StopReason::ContactForce) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: contact force "
@@ -226,6 +252,21 @@ int main(int argc, char** argv) {
             if (json_number(msg, "n", n)) {
                 const bool was = view.stopped;
                 monitor.force(n, view);
+                check_stop(was, now);
+            }
+        } else if (cmd == "attention") {
+            bool enabled = false, attentive = false;
+            if (json_bool(msg, "enabled", enabled) &&
+                json_bool(msg, "attentive", attentive)) {
+                const bool was = view.stopped;
+                const bool was_on = view.attention_enabled;
+                monitor.attention(enabled, attentive, view);
+                if (was_on != view.attention_enabled && !view.stopped) {
+                    notify("info", view.attention_enabled
+                                       ? "Operator attention monitoring ON "
+                                         "(QNX safety_monitor)"
+                                       : "Operator attention monitoring OFF");
+                }
                 check_stop(was, now);
             }
         } else if (cmd == "reset") {
@@ -319,6 +360,9 @@ int main(int argc, char** argv) {
         t.stress_low_prio = stress.low_priority();
         t.stress_mops = stress.work_rate(now);
         t.stress_left_s = stress.seconds_left(now);
+        t.attention_enabled = view.attention_enabled;
+        t.attentive = view.attentive;
+        t.inattentive_ms = view.inattentive_ms;
         server.send_text(state_json(t));
     }
     name_close(coid);
