@@ -28,13 +28,13 @@ Everything below runs on **QNX OS 8.0 (aarch64le) under QEMU**, built with the *
 | Only the operator can restart the arm after a stop | `ConnectClientInfo` (sender's uid and pid from the kernel); gateway runs as `qnxuser` via `on -u` | [`safety_monitor.cpp:252`](safety_monitor.cpp#L252), [`operator_console.cpp`](operator_console.cpp) | Click **Operator reset** in the browser: QNX prints `RESET REFUSED … (uid 1000)`; type `r` + Enter in the QNX operator console: `OPERATOR RESET` |
 | Priorities: safety first | `on -p 60` / `on -p 50`, `pthread_setschedparam(SCHED_RR, 5)` | [`Makefile`](Makefile) (`qnx-live`), [`cpu_stress.cpp:11`](cpu_stress.cpp#L11) | **Stress the CPU (60 s)**: 100% load at priority 5, no safety stop, timing chart |
 | Fault-injection controller for 14 scenarios | `name_open`, `MsgSend` | [`controller.cpp`](controller.cpp) | `make qnx-scenarios`: one `RESULT,…` line per run |
-| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `76 tests, 0 failed` on QNX |
+| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `86 tests, 0 failed` on QNX |
 
 Results measured on QNX (details in [qnx/README.md](qnx/README.md)):
 
 | Test on QNX 8.0 (QEMU) | Result |
 |---|---|
-| Unit and property tests | 76 / 76 pass |
+| Unit and property tests | 86 / 86 pass |
 | 14 fault scenarios × 8 repeats | 112 / 112 pass |
 | Live demo: force, wound, crash, rogue commands | every one stopped by the QNX monitor (contact force at 16.4 N peak; crash seen ~60 ms after the last approved move) |
 | Operator attention: look away 1 s / 4 s / tracker silent | hold and resume / `operator inattentive` stop / `attention sensor silent` stop, all decided by the QNX monitor |
@@ -76,6 +76,7 @@ The rules, checked on every move ([`safety_core.cpp`](safety_core.cpp), traced t
 | 8 | Contact force | Force above 5 N, or an invalid sensor reading |
 | 9 | Operator inattentive | Eye tracking on, and the operator looked away for more than 3 s |
 | 10 | Attention sensor silent | Eye tracking on, and no attention report for 500 ms |
+| 11 | Arm collision | Two-arm mode: a step would bring one arm closer than 1 unit (5 cm) to the other |
 
 ## Build and run
 
@@ -84,7 +85,7 @@ The rules, checked on every move ([`safety_core.cpp`](safety_core.cpp), traced t
 ### 1. Without QNX (any Mac or Linux machine)
 
 ```sh
-make test          # 76 unit + property tests (ASan/UBSan)
+make test          # 86 unit + property tests (ASan/UBSan)
 make campaign      # 14 fault scenarios × 200 trials, simulated time
 make demo          # dashboard + simulator: open http://localhost:8080
 make mujoco-setup  # once: Python venv with MuJoCo
@@ -97,7 +98,7 @@ One-time setup (QNX SDP 8.0 in Docker, QEMU, the QNX image): see [qnx/README.md]
 
 ```sh
 make qnx-boot                 # terminal 1: boot QNX in QEMU (quit: Ctrl-A, X)
-make qnx-test                 # build with q++, copy to QNX, run the 76 tests on QNX
+make qnx-test                 # build with q++, copy to QNX, run the 86 tests on QNX
 make qnx-scenarios REPEATS=4  # all 14 fault scenarios through the real QNX processes
 make qnx-report               # results → build/qnx-report.html
 make qnx-live                 # terminal 2: monitor + gateway on QNX; this terminal
@@ -122,6 +123,8 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | **Hand gestures (camera AI)** | Index fingertip steers (MediaPipe, runs locally in the browser) |
 | **Operator attention (eye tracking)** on, then look away | **HOLD: operator looking away** with a countdown; look back to continue, or after 3 s **SAFE STOP: operator inattentive** |
 | **Download attention log (CSV)** | Per-100 ms trace: head turn/tilt, eye closure, gaze, blink rate, PERCLOS, what the monitor decided |
+| **Two arms (both hands)** | Second arm on the right. Hand gestures: each hand steers its own arm. Mouse: hold Shift for the right arm. Dashed rings show the 5 cm keep-out distance |
+| **Two arms** + **AI auto-scan with a bug** | The right arm drifts toward the left one: **SAFE STOP: arm collision (right arm)**, both arms stop and lift |
 | **Operator reset** | Mac simulator: motion re-enabled. **On QNX: refused** (the browser isn't trusted to restart the arm); type `r` + Enter in the QNX operator console instead |
 
 ## Repository map
@@ -129,6 +132,7 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | Path | What it is |
 |---|---|
 | `safety_core.hpp/.cpp` | The rules and the latched stop. Plain C++, no QNX, no heap after construction; shared by every build |
+| `arm_system.hpp/.cpp` | One or two arms as one safety system: per-arm checks, minimum separation, one stop for all (SR-12) |
 | `safety_monitor.cpp` | QNX process: IPC server + timer-pulse watchdog around the core; operator-only reset |
 | `operator_console.cpp` | QNX process: the reset button, the only process allowed to clear a stop |
 | `qnx_gateway.cpp` | QNX process: serves the dashboard, forwards every move, force reading and reset with `MsgSend` |
@@ -141,7 +145,7 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | `sim/mujoco/` | MuJoCo arm: inverse kinematics, contact force, viewer |
 | `tests/`, `tools/` | Tests, fault campaign, QNX report generator |
 | `qnx/` | Docker SDP container, QEMU boot/image scripts, target helpers |
-| `docs/HAZARDS.md` | Hazards H-1…H-10 → safety requirements SR-1…SR-11 → tests |
+| `docs/HAZARDS.md` | Hazards H-1…H-11 → safety requirements SR-1…SR-12 → tests |
 
 ## Built during the QNX hackathon (Nov 2026)
 
@@ -151,6 +155,7 @@ The repository was created on 8 Nov 2026; the full history is in the commits.
 - **10 Nov**: first build and run on real QNX 8.0 (aarch64le, QEMU) from an Apple Silicon Mac; QEMU timing profile; QNX gateway so QNX makes the live decisions; MuJoCo arm with contact-force rule; QNX results report; remote-ultrasound scenario; CPU stress test with live timing chart.
 - **24 Nov**: operator attention monitoring (SR-11): webcam eye and head tracking in the browser; the QNX monitor stops the arm if the operator looks away for more than 3 s or the tracker goes silent; fatigue trace (blink rate, PERCLOS) logged to CSV.
 - **27 Nov**: security hardening: only the operator console can reset a stop (sender credentials checked with `ConnectClientInfo`, gateway runs unprivileged), origin and host checks against cross-site WebSocket hijacking and DNS rebinding, mandatory attention mode; [SECURITY.md](SECURITY.md).
+- **3 Dec**: two robot arms (SR-12): each with its own checks and watchdog, kept at least 5 cm apart by the QNX monitor, one stop for both; both-hands control and a mirrored second arm in MuJoCo; a clearer eye-tracking warning on the workspace.
 
 ## Security
 

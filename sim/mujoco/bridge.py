@@ -92,13 +92,13 @@ class Link:
             ev, self.events = self.events, []
         return ev
 
-    def send_force(self, newtons):
+    def send_force(self, arm, newtons):
         with self.lock:
             ws = self.ws
         if ws is None:
             return
         try:
-            ws.send(json.dumps({"cmd": "force", "n": round(newtons, 3)}))
+            ws.send(json.dumps({"cmd": "force", "arm": arm, "n": round(newtons, 3)}))
         except Exception:
             pass
 
@@ -120,28 +120,35 @@ def write_png(path, rgb):
 
 
 class Arm:
-    def __init__(self):
-        self.m = mujoco.MjModel.from_xml_string(S.build_xml())
-        self.d = mujoco.MjData(self.m)
-        gid = lambda n: mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_GEOM, n)
-        self.tip = gid("tip")
+    """One SCARA arm of the scene (see scene.ARMS)."""
+
+    def __init__(self, m, d, spec, start):
+        self.m, self.d, self.spec = m, d, spec
+        p = spec["prefix"]
+        gid = lambda n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, n)
+        aid = lambda n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, n)
+        jid = lambda n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)
+        self.tip = gid(p + "tip")
         self.tissue = gid("tissue")
-        self.lamp = gid("lamp")
-        self.target_mocap = self.m.body_mocapid[
-            mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, "target")]
+        self.lamp = gid(p + "lamp")
+        self.act = [aid(p + "a1"), aid(p + "a2"), aid(p + "az")]
+        self.qadr = [m.jnt_qposadr[jid(p + n)] for n in ("j1", "j2", "slide")]
+        self.target_mocap = m.body_mocapid[
+            mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, p + "target")]
         self.retracted = False
         self.hold_at = None  # Physical tip position frozen at a safe stop.
         self._f6 = np.zeros(6)
-        # Start over workspace unit (1, 1), like the simulator, and settle.
-        self.command(1.0, 1.0, retract=False)
-        self.d.qpos[:3] = self.d.ctrl[:3]
-        mujoco.mj_forward(self.m, self.d)
+        # Start over the arm's start position, settled.
+        self.command(*start, retract=False)
+        for a, q in zip(self.act, self.qadr):
+            d.qpos[q] = d.ctrl[a]
 
     def command(self, ux, uy, retract):
         x, y = S.unit_to_world(ux, uy)
-        q1, q2 = S.scara_ik(x, y)
+        q1, q2 = S.scara_ik(x, y, self.spec["base"], self.spec["elbow"])
         z = S.TOOL_RETRACT_Z if retract else S.TOOL_WORK_Z
-        self.d.ctrl[:] = [q1, q2, S.slide_for_tip_height(z)]
+        for a, v in zip(self.act, (q1, q2, S.slide_for_tip_height(z))):
+            self.d.ctrl[a] = v
 
     def over_tissue(self, ux, uy):
         margin = S.TOOL_RADIUS / S.UNIT + 0.15
@@ -168,45 +175,75 @@ class Arm:
         self.d.mocap_pos[self.target_mocap] = [x, y, 0.002]
 
 
+class Robot:
+    """The scene: every arm in scene.ARMS, in one MuJoCo model."""
+
+    def __init__(self):
+        self.m = mujoco.MjModel.from_xml_string(S.build_xml())
+        self.d = mujoco.MjData(self.m)
+        self.arms = [Arm(self.m, self.d, spec, start)
+                     for spec, start in zip(S.ARMS, S.ARM_STARTS)]
+        mujoco.mj_forward(self.m, self.d)
+
+
 GREEN = (0.1, 0.75, 0.3, 1)
 AMBER = (0.95, 0.65, 0.1, 1)
 RED = (0.9, 0.15, 0.15, 1)
 GRAY = (0.5, 0.5, 0.5, 1)
 
 
-def control_step(arm, link):
-    """Apply the latest approved position; return a one-line status."""
+def arm_states(st):
+    """Per-arm telemetry; older single-arm servers send only top-level fields."""
+    if st.get("arms"):
+        return st["arms"]
+    return [{k: st.get(k) for k in ("x", "y", "tx", "ty", "has_target", "holding", "force")}]
+
+
+def control_step(robot, link):
+    """Apply the latest approved positions; return a one-line status."""
     st, fresh, _ = link.snapshot()
     if st is None:
-        arm.set_lamp(GRAY)
-        arm.command(*arm.tip_units()[:2], retract=True)
+        for arm in robot.arms:
+            arm.set_lamp(GRAY)
+            arm.command(*arm.tip_units()[:2], retract=True)
         return "no telemetry"
-    ux, uy = st["x"], st["y"]
     stopped = bool(st.get("stopped"))
-    if st.get("has_target"):
-        arm.set_target(st["tx"], st["ty"])
-    # On a stop, freeze where the tip physically is (it may lag the last
-    # approved position, e.g. when blocked by tissue), not where it was
-    # heading. Released on reset.
-    if stopped or not fresh:
-        if arm.hold_at is None:
-            arm.hold_at = arm.tip_units()[:2]
-        ux, uy = arm.hold_at
-    else:
-        arm.hold_at = None
-    # Safe state: retract on a stop or when telemetry goes stale. After a
-    # reset, stay retracted until the tip is clear of the tissue.
-    retract = stopped or not fresh or (arm.retracted and arm.over_tissue(ux, uy))
-    arm.retracted = retract
-    arm.command(ux, uy, retract)
-    if stopped or not fresh:
-        arm.set_lamp(RED)
-    elif st.get("holding"):
-        arm.set_lamp(AMBER)
-    else:
-        arm.set_lamp(GREEN)
-    state = "STOPPED: " + st.get("reason", "?") if stopped else ("stale" if not fresh else "running")
-    return state
+    states = arm_states(st)
+    for i, arm in enumerate(robot.arms):
+        if i >= len(states):
+            # The server runs fewer arms: park this one, retracted.
+            arm.set_lamp(GRAY)
+            arm.command(*S.ARM_STARTS[i], retract=True)
+            continue
+        a = states[i]
+        ux, uy = a["x"], a["y"]
+        if a.get("has_target"):
+            arm.set_target(a["tx"], a["ty"])
+        # On a stop, freeze where the tip physically is (it may lag the last
+        # approved position, e.g. when blocked by tissue), not where it was
+        # heading. Released on reset.
+        if stopped or not fresh:
+            if arm.hold_at is None:
+                arm.hold_at = arm.tip_units()[:2]
+            ux, uy = arm.hold_at
+        else:
+            arm.hold_at = None
+        # Safe state: retract on a stop or when telemetry goes stale. After a
+        # reset, stay retracted until the tip is clear of the tissue.
+        retract = stopped or not fresh or (arm.retracted and arm.over_tissue(ux, uy))
+        arm.retracted = retract
+        arm.command(ux, uy, retract)
+        if stopped or not fresh:
+            arm.set_lamp(RED)
+        elif a.get("holding"):
+            arm.set_lamp(AMBER)
+        else:
+            arm.set_lamp(GREEN)
+    if stopped:
+        who = st.get("cause_arm", -1)
+        tag = f" ({'left' if who == 0 else 'right'} arm)" if len(states) > 1 and who in (0, 1) else ""
+        return "STOPPED: " + st.get("reason", "?") + tag
+    return "stale" if not fresh else "running"
 
 
 def main():
@@ -218,21 +255,21 @@ def main():
     ap.add_argument("--force-hz", type=float, default=100.0)
     args = ap.parse_args()
 
-    arm = Arm()
+    robot = Robot()
     link = Link(args.url)
     renderer = None
     viewer = None
     if args.headless:
         if args.snapshot:
-            renderer = mujoco.Renderer(arm.m, 480, 640)
+            renderer = mujoco.Renderer(robot.m, 480, 640)
     else:
         from mujoco import viewer as mj_viewer
-        viewer = mj_viewer.launch_passive(arm.m, arm.d, show_left_ui=False,
+        viewer = mj_viewer.launch_passive(robot.m, robot.d, show_left_ui=False,
                                               show_right_ui=False)
         cx, cy = S.unit_to_world(4, 4)
-        viewer.cam.lookat[:] = [cx * 0.8, cy, 0.05]
-        viewer.cam.distance = 1.25
-        viewer.cam.azimuth = 150
+        viewer.cam.lookat[:] = [cx, cy, 0.05]
+        viewer.cam.distance = 1.45
+        viewer.cam.azimuth = 120
         viewer.cam.elevation = -32
 
     # Ctrl-C or kill: leave the loop cleanly so the snapshot/viewer close run.
@@ -243,7 +280,8 @@ def main():
     start = time.monotonic()
     next_force = start
     next_print = start
-    peak_force = 0.0  # Peak since the last report, so no spike is missed.
+    # Peak per arm since the last report, so no spike is missed.
+    peak_force = [0.0] * len(robot.arms)
     last_state = ""
     try:
         while True:
@@ -252,23 +290,28 @@ def main():
                 break
             if viewer is not None and not viewer.is_running():
                 break
-            state = control_step(arm, link)
+            state = control_step(robot, link)
             # Keep simulated time in step with wall-clock time.
             target_t = now - start
-            while arm.d.time < target_t:
-                mujoco.mj_step(arm.m, arm.d)
-                peak_force = max(peak_force, arm.contact_force())
-            force = arm.contact_force()
+            while robot.d.time < target_t:
+                mujoco.mj_step(robot.m, robot.d)
+                for i, arm in enumerate(robot.arms):
+                    peak_force[i] = max(peak_force[i], arm.contact_force())
+            st, _, _ = link.snapshot()
+            n_arms = len(arm_states(st)) if st else 1
             if now >= next_force:
-                link.send_force(peak_force)
-                peak_force = 0.0
+                for i in range(min(n_arms, len(robot.arms))):
+                    link.send_force(i, peak_force[i])
+                peak_force = [0.0] * len(robot.arms)
                 next_force = now + 1.0 / args.force_hz
             for ev in link.drain_events():
                 print(f"[monitor] {ev}", flush=True)
             if state != last_state or now >= next_print:
-                ux, uy, z = arm.tip_units()
-                print(f"[bridge] t={target_t:6.1f}s  {state:<32} tip=({ux:5.2f},{uy:5.2f}) "
-                      f"z={z * 100:4.1f}cm  force={force:5.2f} N", flush=True)
+                tips = "  ".join(
+                    f"{'LR'[i]}=({a.tip_units()[0]:5.2f},{a.tip_units()[1]:5.2f}) "
+                    f"z={a.tip_units()[2] * 100:4.1f}cm F={a.contact_force():4.1f}N"
+                    for i, a in enumerate(robot.arms[:n_arms]))
+                print(f"[bridge] t={target_t:6.1f}s  {state:<38} {tips}", flush=True)
                 last_state = state
                 next_print = now + 2.0
             if viewer is not None:
@@ -280,9 +323,9 @@ def main():
         if renderer is not None:
             cam = mujoco.MjvCamera()
             cx, cy = S.unit_to_world(4, 4)
-            cam.lookat[:] = [cx * 0.8, cy, 0.05]
-            cam.distance, cam.azimuth, cam.elevation = 1.25, 150, -32
-            renderer.update_scene(arm.d, camera=cam)
+            cam.lookat[:] = [cx, cy, 0.05]
+            cam.distance, cam.azimuth, cam.elevation = 1.45, 120, -35
+            renderer.update_scene(robot.d, camera=cam)
             write_png(args.snapshot, renderer.render())
             print(f"[bridge] snapshot saved to {args.snapshot}", flush=True)
         if viewer is not None:

@@ -16,8 +16,8 @@ HOST_CXXFLAGS := -std=c++17 -Wall -Wextra -Wpedantic -Werror -g -O1 \
                  -fsanitize=address,undefined -fno-omit-frame-pointer \
                  -fno-sanitize-recover=all -I.
 
-CORE_SRC := safety_core.cpp
-CORE_HDR := safety_core.hpp motion_shaper.hpp
+CORE_SRC := safety_core.cpp arm_system.cpp
+CORE_HDR := safety_core.hpp arm_system.hpp motion_shaper.hpp
 SCEN_SRC := scenarios.cpp
 SCEN_HDR := scenarios.hpp
 
@@ -28,7 +28,7 @@ STRESS_HDR := cpu_stress.hpp
 NET_SRC  := net/sha1.cpp net/ws_server.cpp
 NET_HDR  := net/sha1.hpp net/ws_server.hpp net/origin_policy.hpp
 
-TEST_SRC := tests/safety_core_test.cpp tests/property_test.cpp tests/live_test.cpp
+TEST_SRC := tests/safety_core_test.cpp tests/property_test.cpp tests/live_test.cpp tests/arm_system_test.cpp
 TEST_HDR := tests/test_framework.hpp net/origin_policy.hpp
 
 $(BUILD)/safety_core_test: $(TEST_SRC) $(TEST_HDR) $(CORE_SRC) $(CORE_HDR) $(LIVE_SRC) $(LIVE_HDR) net/sha1.cpp net/sha1.hpp
@@ -140,7 +140,7 @@ qnx-scenarios: qnx-deploy
 # ATTENTION=1 makes operator attention mandatory (--require-attention).
 LIVE_MONITOR_FLAGS := $(if $(filter 1,$(ATTENTION)),--require-attention,)
 qnx-live: qnx-deploy
-	qnx/vm/target.sh ssh -t 'cd /data/surgisafe && slay -f qnx_gateway safety_monitor operator_console 2>/dev/null; (on -p 60 ./safety_monitor --profile $(PROFILE) $(LIVE_MONITOR_FLAGS) &) && sleep 1 && (on -u qnxuser -p 50 ./qnx_gateway --profile $(PROFILE) --dir dashboard &) && sleep 1 && ./operator_console; slay -f qnx_gateway; slay -f safety_monitor'
+	qnx/vm/target.sh ssh -t 'cd /data/surgisafe && slay -f qnx_gateway safety_monitor operator_console 2>/dev/null; (on -p 60 ./safety_monitor --profile $(PROFILE) --arms 2 $(LIVE_MONITOR_FLAGS) &) && sleep 1 && (on -u qnxuser -p 50 ./qnx_gateway --profile $(PROFILE) --dir dashboard &) && sleep 1 && ./operator_console; slay -f qnx_gateway; slay -f safety_monitor'
 
 # Fetch the last qnx-scenarios results and build build/qnx-report.html.
 qnx-report:

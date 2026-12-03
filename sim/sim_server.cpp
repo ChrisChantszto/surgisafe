@@ -11,6 +11,7 @@
 //
 // Timing in this simulator is macOS/Linux best-effort, not real-time.
 
+#include "arm_system.hpp"
 #include "cpu_stress.hpp"
 #include "live_controller.hpp"
 #include "net/json_util.hpp"
@@ -24,6 +25,8 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
+#include <algorithm>
 
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -77,19 +80,33 @@ std::uint64_t now_ns() {
 struct Sim {
     Envelope env = default_envelope();
     Point start{1.0, 1.0};
-    std::unique_ptr<SafetyCore> core;
-    std::unique_ptr<LiveController> ctl;
+    // Two arms (SR-12). The dashboard decides whether it drives one or
+    // both; an arm without targets holds still where it is.
+    static constexpr std::size_t kArms = 2;
+    Point starts[kArms] = {{1.0, 1.0}, {7.0, 1.0}};
+    std::unique_ptr<ArmSystem> sys;
+    std::vector<LiveController> ctls;
     std::uint64_t last_accept_ns = 0;
     std::uint64_t accepted = 0;
     std::uint64_t stops = 0;
     double last_silence_ms = 0.0;
 
-    Sim() { reset(start); }
+    Sim() { build(); }
 
-    void reset(Point at) {
-        core = std::make_unique<SafetyCore>(env, at);
-        if (!ctl) ctl = std::make_unique<LiveController>(env, at);
-        ctl->reset(at);
+    void build() {
+        sys = std::make_unique<ArmSystem>(env, kArms, starts);
+        ctls.clear();
+        for (std::size_t i = 0; i < kArms; ++i) {
+            ctls.emplace_back(env, starts[i], 1 + i);
+        }
+        last_accept_ns = 0;
+    }
+
+    void reset() {
+        sys->reset();
+        for (std::size_t i = 0; i < kArms; ++i) {
+            ctls[i].reset(sys->arm(i).position());
+        }
         last_accept_ns = 0;
     }
 };
@@ -136,8 +153,13 @@ int main(int argc, char** argv) {
     Sim sim;
     if (require_attention) {
         sim.env.attention_required = true;
-        sim.reset(sim.start);
+        sim.build();
     }
+    ArmSystem& sys = *sim.sys;
+    auto arm_of = [](const std::string& msg) -> std::size_t {
+        double a = 0;
+        return json_number(msg, "arm", a) && a == 1.0 ? 1 : 0;
+    };
     std::uint32_t last_cycle = 0;  // Last cycle sent; used in stop reports.
     CpuStress stress;
     constexpr std::uint64_t kStressDurationNs = 60'000'000'000ULL;
@@ -148,40 +170,55 @@ int main(int argc, char** argv) {
     };
     auto report_stop = [&](std::uint64_t at_ns, std::uint32_t cycle) {
         ++sim.stops;
-        char text[160];
-        if (sim.core->stop_reason() == StopReason::WatchdogTimeout &&
+        const int c = sys.cause_arm();
+        char which[24] = "";
+        if (c >= 0) {
+            std::snprintf(which, sizeof which, " on the %s arm",
+                          arm_name(static_cast<std::size_t>(c)));
+        }
+        char text[200];
+        if (sys.stop_reason() == StopReason::WatchdogTimeout &&
             sim.last_accept_ns) {
             sim.last_silence_ms = (at_ns - sim.last_accept_ns) / 1e6;
             std::snprintf(text, sizeof text,
-                          "SAFE_STOP: watchdog timeout, %.2f ms after the "
+                          "SAFE_STOP: watchdog timeout%s, %.2f ms after the "
                           "last heartbeat",
-                          sim.last_silence_ms);
-        } else if (sim.core->stop_reason() ==
+                          which, sim.last_silence_ms);
+        } else if (sys.stop_reason() == StopReason::ArmCollision) {
+            std::snprintf(text, sizeof text,
+                          "SAFE_STOP: the %s arm would come closer than %.1f "
+                          "to the other arm",
+                          arm_name(static_cast<std::size_t>(c >= 0 ? c : 0)),
+                          sys.min_separation());
+        } else if (sys.stop_reason() ==
                    StopReason::OperatorInattentive) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP: operator looked away for more than "
                           "%.1f s",
                           sim.env.attention_limit_ns / 1e9);
-        } else if (sim.core->stop_reason() ==
+        } else if (sys.stop_reason() ==
                    StopReason::AttentionSensorSilent) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP: attention sensor silent for more than "
                           "%.0f ms",
                           sim.env.attention_report_timeout_ns / 1e6);
-        } else if (sim.core->stop_reason() == StopReason::ContactForce) {
+        } else if (sys.stop_reason() == StopReason::ContactForce) {
             std::snprintf(text, sizeof text,
-                          "SAFE_STOP: contact force %.2f N (limit %.1f N)",
-                          sim.core->last_force(),
-                          sim.env.max_contact_force_n);
+                          "SAFE_STOP: contact force %.2f N%s (limit %.1f N)",
+                          sys.arm(c >= 0 ? static_cast<std::size_t>(c) : 0)
+                              .last_force(),
+                          which, sim.env.max_contact_force_n);
         } else {
-            std::snprintf(text, sizeof text, "SAFE_STOP: %s (cycle %u)",
-                          to_string(sim.core->stop_reason()), cycle);
+            std::snprintf(text, sizeof text, "SAFE_STOP: %s%s (cycle %u)",
+                          to_string(sys.stop_reason()), which, cycle);
         }
         notify("stop", text);
     };
 
     server.on_open = [&] {
-        server.send_text(envelope_json(sim.env, kPeriodNs, "mac-sim"));
+        server.send_text(envelope_json(sim.env, kPeriodNs, "mac-sim",
+                                       Sim::kArms, sim.starts,
+                                       sys.min_separation()));
         notify("info", "Client connected to simulator");
     };
     server.on_message = [&](const std::string& msg) {
@@ -191,24 +228,26 @@ int main(int argc, char** argv) {
         if (cmd == "target") {
             double x = 0, y = 0;
             if (json_number(msg, "x", x) && json_number(msg, "y", y)) {
-                sim.ctl->set_target(Point{x, y}, now);
+                sim.ctls[arm_of(msg)].set_target(Point{x, y}, now);
             }
         } else if (cmd == "reset") {
-            if (sim.core->stopped()) {
-                sim.reset(sim.core->position());
+            if (sys.stopped()) {
+                sim.reset();
                 notify("info", "Operator reset: motion re-enabled");
             }
         } else if (cmd == "freeze") {
             double ms = 20;
             json_number(msg, "ms", ms);
             if (ms > 0 && ms <= 1000) {
-                sim.ctl->freeze_for(static_cast<std::uint64_t>(ms * 1e6), now);
+                for (auto& ctl : sim.ctls) {
+                    ctl.freeze_for(static_cast<std::uint64_t>(ms * 1e6), now);
+                }
                 notify("fault", "Injected controller freeze: " +
                                     std::to_string(static_cast<int>(ms)) +
                                     " ms");
             }
         } else if (cmd == "kill") {
-            sim.ctl->kill();
+            for (auto& ctl : sim.ctls) ctl.kill();
             notify("fault", "Injected controller crash");
         } else if (cmd == "force") {
             // Contact-force sensor reading from the physics simulation
@@ -216,9 +255,9 @@ int main(int argc, char** argv) {
             // the monitor directly, not through the planner's channel.
             double n = 0;
             if (json_number(msg, "n", n)) {
-                const bool was_stopped = sim.core->stopped();
-                sim.core->on_force(n);
-                if (!was_stopped && sim.core->stopped()) {
+                const bool was_stopped = sys.stopped();
+                sys.on_force(arm_of(msg), n);
+                if (!was_stopped && sys.stopped()) {
                     report_stop(now, last_cycle);
                 }
             }
@@ -227,23 +266,22 @@ int main(int argc, char** argv) {
             bool enabled = false, attentive = false;
             if (json_bool(msg, "enabled", enabled) &&
                 json_bool(msg, "attentive", attentive)) {
-                const bool was_stopped = sim.core->stopped();
-                const bool was_on = sim.core->attention_enabled();
-                sim.core->on_attention(enabled, attentive, now);
-                if (was_on != sim.core->attention_enabled() &&
-                    !sim.core->stopped()) {
-                    notify("info", sim.core->attention_enabled()
+                const bool was_stopped = sys.stopped();
+                const bool was_on = sys.attention_enabled();
+                sys.on_attention(enabled, attentive, now);
+                if (was_on != sys.attention_enabled() && !sys.stopped()) {
+                    notify("info", sys.attention_enabled()
                                        ? "Operator attention monitoring ON"
                                        : "Operator attention monitoring OFF");
                 }
-                if (!was_stopped && sim.core->stopped()) {
+                if (!was_stopped && sys.stopped()) {
                     report_stop(now, last_cycle);
                 }
             }
         } else if (cmd == "rogue") {
             bool on = true;
             json_bool(msg, "on", on);
-            sim.ctl->set_rogue(on);
+            for (auto& ctl : sim.ctls) ctl.set_rogue(on);
             notify("fault", on ? "Controller compromised: rogue commands"
                                : "Rogue commands off");
         } else if (cmd == "stress") {
@@ -270,9 +308,9 @@ int main(int argc, char** argv) {
 
         // Watchdog: in the QNX monitor this is a timer pulse at the
         // deadline; here we check every loop iteration (about 1 ms).
-        if (!sim.core->stopped()) {
-            sim.core->on_tick(now);
-            if (sim.core->stopped()) report_stop(now, last_cycle);
+        if (!sys.stopped()) {
+            sys.on_tick(now);
+            if (sys.stopped()) report_stop(now, last_cycle);
         }
 
         if (now < next_release) continue;
@@ -283,17 +321,18 @@ int main(int argc, char** argv) {
         }
 
         if (stress.expire(now)) notify("info", "CPU stress OFF (60 s limit)");
-        std::uint32_t cycle = 0;
-        Point proposal{};
         double decide_us = 0.0;
-        // A stopped monitor gets no more requests: the controller in the
-        // QNX build exits on SAFE_STOP; here it simply waits for a reset.
-        if (!sim.core->stopped() &&
-            sim.ctl->make_request(now, cycle, proposal)) {
-            last_cycle = cycle;
+        // One proposal per arm. A stopped monitor gets no more requests:
+        // the controller in the QNX build exits on SAFE_STOP; here it
+        // simply waits for a reset.
+        for (std::size_t i = 0; i < Sim::kArms && !sys.stopped(); ++i) {
+            std::uint32_t cycle = 0;
+            Point proposal{};
+            if (!sim.ctls[i].make_request(now, cycle, proposal)) continue;
+            if (i == 0) last_cycle = cycle;
             const std::uint64_t t0 = now_ns();
-            const Decision d = sim.core->on_request(cycle, proposal, now);
-            decide_us = (now_ns() - t0) / 1e3;
+            const Decision d = sys.on_request(i, cycle, proposal, now);
+            decide_us += (now_ns() - t0) / 1e3;
             if (d.permitted) {
                 ++sim.accepted;
                 sim.last_accept_ns = now;
@@ -304,18 +343,31 @@ int main(int argc, char** argv) {
 
         Telemetry t;
         t.cycle = last_cycle;
-        t.position = sim.core->position();
-        t.velocity = sim.core->velocity();
-        t.target = sim.ctl->target();
-        t.has_target = sim.ctl->has_target();
-        t.stopped = sim.core->stopped();
-        t.holding = sim.ctl->holding();
-        t.reason = sim.core->stop_reason();
-        t.controller = sim.ctl->mode();
+        t.n_arms = Sim::kArms;
+        t.cause_arm = sys.cause_arm();
+        bool all_holding = true;
+        for (std::size_t i = 0; i < Sim::kArms; ++i) {
+            Telemetry::Arm& a = t.arm[i];
+            a.position = sys.arm(i).position();
+            a.velocity = sys.stopped() ? Point{0, 0} : sys.arm(i).velocity();
+            a.target = sim.ctls[i].target();
+            a.has_target = sim.ctls[i].has_target();
+            a.holding = sim.ctls[i].holding();
+            a.force = sys.arm(i).last_force();
+            all_holding = all_holding && a.holding;
+        }
+        t.position = t.arm[0].position;
+        t.velocity = t.arm[0].velocity;
+        t.target = t.arm[0].target;
+        t.has_target = t.arm[0].has_target;
+        t.stopped = sys.stopped();
+        t.holding = all_holding;
+        t.reason = sys.stop_reason();
+        t.controller = sim.ctls[0].mode();
         t.accepted = sim.accepted;
         t.stops = sim.stops;
         t.silence_ms = sim.last_silence_ms;
-        t.force = sim.core->last_force();
+        t.force = std::max(t.arm[0].force, t.arm[1].force);
         t.decide_us = decide_us;
         t.late_us = late_us;
         t.stress = stress.running();
@@ -323,9 +375,9 @@ int main(int argc, char** argv) {
         t.stress_low_prio = stress.low_priority();
         t.stress_mops = stress.work_rate(now);
         t.stress_left_s = stress.seconds_left(now);
-        t.attention_enabled = sim.core->attention_enabled();
-        t.attentive = sim.core->operator_attentive();
-        t.inattentive_ms = sim.core->inattentive_ns(now) / 1e6;
+        t.attention_enabled = sys.attention_enabled();
+        t.attentive = sys.operator_attentive();
+        t.inattentive_ms = sys.inattentive_ns(now) / 1e6;
         server.send_text(state_json(t));
     }
     std::printf("Simulator stopped\n");

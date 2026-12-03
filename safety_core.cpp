@@ -57,6 +57,7 @@ const char* to_string(StopReason reason) {
     case StopReason::ContactForce: return "contact force";
     case StopReason::OperatorInattentive: return "operator inattentive";
     case StopReason::AttentionSensorSilent: return "attention sensor silent";
+    case StopReason::ArmCollision: return "arm collision";
     }
     return "unknown";
 }

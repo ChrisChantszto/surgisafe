@@ -28,6 +28,7 @@ cycle. All limits live in one `Envelope` struct ([safety_core.hpp](../safety_cor
 | H-8 | Instrument enters or cuts across a critical structure | Planner ignores anatomy, tracking error, deliberate bad command |
 | H-9 | Instrument presses too hard on tissue | Planner steers into tissue, tracking error, faulty or disconnected force sensor |
 | H-10 | The arm moves while the remote operator is not watching | Operator distracted, drowsy or away from the console; an AI auto-scan left unsupervised; attention tracker frozen |
+| H-11 | Two instrument arms collide, or one keeps moving while the other has failed | Two-handed operation, planner bug steering one arm into the other, a fault on one arm only |
 
 ## Safety requirements
 
@@ -44,6 +45,7 @@ cycle. All limits live in one `Envelope` struct ([safety_core.hpp](../safety_cor
 | SR-9 | A move is committed only if the straight path from the current position to the target does not enter any no-go zone | H-8 | `segment_hits_zone`, `SafetyCore::check` |
 | SR-10 | If the measured contact force exceeds `max_contact_force_n` (5 N), or the reading is not a valid number, the monitor latches a safe stop; the arm then holds where the tip physically is and retracts the instrument | H-9 | `SafetyCore::on_force`; force from the MuJoCo simulation (`sim/mujoco/bridge.py`) |
 | SR-11 | While attention monitoring is on: the planner holds the arm as soon as the operator looks away; the monitor latches a safe stop if the operator stays inattentive for more than `attention_limit_ns` (3 s), or if the attention sensor reports less often than `attention_report_timeout_ns` (500 ms). A late report does not excuse the silence before it. The monitor's QNX timer is aimed at the earliest of the heartbeat and attention deadlines | H-10 | `SafetyCore::on_attention`, `attention_check`, `next_deadline_ns`; `AttentionReport` handling and `rearm` in safety_monitor.cpp; webcam face tracking in `dashboard/app.js` |
+| SR-12 | With two arms, each arm has its own complete set of checks (SR-1 to SR-11, its own sequence numbers and heartbeat deadline), and a step of one arm is committed only if its path stays at least `min_separation` (1 unit, 5 cm) from where the other arm is. Any stop on either arm stops both, with the same reason, and records which arm caused it | H-11 | `ArmSystem` ([arm_system.cpp](../arm_system.cpp)); `safety_monitor --arms 2`; `MoveRequest::arm` |
 
 When several rules are broken at once, the reported reason follows this
 priority: deadline (SR-5), operator attention (SR-11), workspace (SR-2),
@@ -64,6 +66,7 @@ no-go zone (SR-9), speed (SR-1), acceleration (SR-8), sequence (SR-3).
 | SR-9 | `sr9_*` (incl. a path that clips a zone between two legal endpoints) | no accepted path enters a zone | `nogo_intrusion` | same scenario |
 | SR-10 | `sr10_*` (limit, over limit, NaN/negative/infinite readings) | — | — | MuJoCo arm pushed into tissue: stop at the tissue edge, measured peak 10.3 N (see note) |
 | SR-11 | `sr11_*` (off by default, brief look-away allowed, too long latches, caught by timer and by request, silent sensor, late report, disabling, earliest deadline, no overwrite) | — | — | Scripted attention reports against the QNX gateway (see below) |
+| SR-12 | `sr12_*` (independent motion, too close, path sweeping past the other arm, any stop stops both, per-arm watchdog, earliest deadline, unknown arm, close start, attention and reset) | hostile random moves of both arms never break the separation (300 trials) | — | Dashboard "AI auto-scan with a bug" in two-arm mode: QNX stops both arms with `arm collision` |
 | All | — | — | `rogue_ai`: random and hostile commands every cycle; 0 envelope breaches required | same scenario |
 
 Each test name starts with the requirement it verifies. The test suite was

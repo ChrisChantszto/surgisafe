@@ -30,6 +30,7 @@ stop.**
 |---|---|---|---|
 | A crash or bug in the AI or gateway corrupts the safety logic | **QNX process isolation**: the monitor has its own address space; it is reached only through messages | `name_attach` / `MsgReceive` in `safety_monitor.cpp` | Gateway crash ends in a watchdog stop; the monitor keeps running |
 | Dangerous commands (too fast, jerky, out of bounds, into the wound, NaN) | **The monitor owns the position** and checks every step against the envelope | `SafetyCore::check` | `rogue_ai` scenario: random hostile commands, 0 envelope breaches |
+| Two arms driven into each other, or a fault on one arm only | Separation check on every step's path, one stop for both arms, per-arm sequence numbers and watchdogs; an unknown arm index is a monitor fault | `ArmSystem` in `arm_system.cpp` (SR-12) | `sr12_*` tests incl. 300 trials of hostile random moves; buggy two-arm autopilot stopped on QNX with `arm collision` |
 | Replayed or skipped commands | Sequence numbers (SR-3) | `SafetyCore::check` | `replay`, `skip_cycle` scenarios |
 | Malformed messages | Exact size and type checks on every QNX message (`EBADMSG`, `ENOSYS`); wire layouts checked at compile time | `safety_monitor.cpp`, `protocol.hpp` | Unit tests; `static_assert`s |
 | Freeze, crash, network cut | **Silence is a fault**: an absolute deadline that no message can extend; a QNX timer pulse stops the arm by itself; forged or stale pulses can't stop a healthy controller | `WatchdogTimer`, `SafetyCore::on_tick` | `freeze_*`, `crash` scenarios |

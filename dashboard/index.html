@@ -47,9 +47,18 @@
       <button id="reset" class="primary" disabled>Operator reset</button>
     </div>
 
+    <div class="card" id="arms-card" hidden>
+      <h2>Robot arms</h2>
+      <div class="segmented" id="arms-select" role="radiogroup" aria-label="Number of arms">
+        <button data-arms="1" class="active" role="radio" aria-checked="true">One arm</button>
+        <button data-arms="2" role="radio" aria-checked="false">Two arms (both hands)</button>
+      </div>
+      <p class="hint">With two arms, QNX also keeps them at least 5 cm apart (dashed rings). A stop on either arm stops both.</p>
+    </div>
+
     <div class="card">
       <h2>Who is steering?</h2>
-      <div class="segmented" role="radiogroup" aria-label="Planner">
+      <div class="segmented" id="mode-select" role="radiogroup" aria-label="Planner">
         <button data-mode="mouse" class="active" role="radio" aria-checked="true">Remote operator (mouse)</button>
         <button data-mode="hand" role="radio" aria-checked="false">Hand gestures (camera AI)</button>
         <button data-mode="auto" role="radio" aria-checked="false">AI auto-scan</button>

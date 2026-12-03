@@ -49,4 +49,4 @@ jobs:
         run: >
           cppcheck --std=c++17 --language=c++ --enable=warning,performance,portability
           --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem
-          -I . -I tests safety_core.cpp scenarios.cpp live_controller.cpp net/ sim/ tools/ tests/
+          -I . -I tests safety_core.cpp arm_system.cpp scenarios.cpp live_controller.cpp net/ sim/ tools/ tests/

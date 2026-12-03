@@ -40,6 +40,8 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <algorithm>
+#include <vector>
 
 using namespace surgisafe;
 using namespace surgisafe::net;
@@ -60,9 +62,11 @@ std::uint64_t now_ns() {
 struct MonitorView {
     bool stopped = false;
     StopReason reason = StopReason::None;
-    Point position{0, 0};
-    Point velocity{0, 0};
-    double force = 0.0;
+    std::size_t arms = 1;
+    int cause_arm = -1;
+    Point position[kMaxArms]{};
+    Point velocity[kMaxArms]{};
+    double force[kMaxArms]{};
     bool attention_enabled = false;
     bool attentive = false;
     double inattentive_ms = 0.0;
@@ -72,18 +76,19 @@ class MonitorLink {
 public:
     explicit MonitorLink(int coid) : coid_(coid) {}
 
-    bool move(std::uint32_t cycle, Point p, MonitorView& v) {
-        const MoveRequest req{kMoveRequest, 0, cycle, p.x, p.y};
+    bool move(std::size_t arm, std::uint32_t cycle, Point p, MonitorView& v) {
+        const MoveRequest req{kMoveRequest, static_cast<std::uint16_t>(arm),
+                              cycle, p.x, p.y};
         MoveReply rep{};
         if (MsgSend(coid_, &req, sizeof req, &rep, sizeof rep) == -1) {
             std::perror("MsgSend(move)");
             return false;
         }
-        const Point before = v.position;
-        v.position = Point{rep.x, rep.y};
-        v.velocity = rep.permitted
-                         ? Point{rep.x - before.x, rep.y - before.y}
-                         : Point{0, 0};
+        const Point before = v.position[arm];
+        v.position[arm] = Point{rep.x, rep.y};
+        v.velocity[arm] = rep.permitted
+                              ? Point{rep.x - before.x, rep.y - before.y}
+                              : Point{0, 0};
         v.stopped = !rep.permitted;
         v.reason = static_cast<StopReason>(rep.reason);
         return true;
@@ -102,8 +107,9 @@ public:
         return reply(&req, sizeof req, v);
     }
 
-    bool force(double newtons, MonitorView& v) {
-        const ForceReport req{kForceReport, 0, 0, newtons};
+    bool force(std::size_t arm, double newtons, MonitorView& v) {
+        const ForceReport req{kForceReport, static_cast<std::uint16_t>(arm), 0,
+                              newtons};
         return reply(&req, sizeof req, v);
     }
 
@@ -116,12 +122,16 @@ private:
         }
         v.stopped = st.stopped != 0;
         v.reason = static_cast<StopReason>(st.reason);
-        v.position = Point{st.x, st.y};
-        v.force = st.last_force;
+        v.arms = st.arms == 2 ? 2 : 1;
+        v.cause_arm = st.cause_arm;
+        v.position[0] = Point{st.x, st.y};
+        v.position[1] = Point{st.x1, st.y1};
+        v.force[0] = st.last_force;
+        v.force[1] = st.last_force1;
         v.attention_enabled = (st.attention & kAttentionEnabled) != 0;
         v.attentive = (st.attention & kAttentionAttentive) != 0;
         v.inattentive_ms = st.inattentive_ms;
-        if (v.stopped) v.velocity = Point{0, 0};
+        if (v.stopped) v.velocity[0] = v.velocity[1] = Point{0, 0};
         return true;
     }
 
@@ -178,16 +188,28 @@ int main(int argc, char** argv) {
 
     const Envelope env = default_envelope(*profile);
     const std::uint64_t period = profile->period_ns;
-    LiveController ctl(env, view.position);
+    // One controller per arm the monitor runs (safety_monitor --arms).
+    const std::size_t arms = view.arms;
+    std::vector<LiveController> ctls;
+    for (std::size_t i = 0; i < arms; ++i) {
+        ctls.emplace_back(env, view.position[i], 1 + i);
+    }
+    const Point starts[kMaxArms] = {view.position[0], view.position[1]};
+    // Parses an "arm" field; anything but 1 means the left arm.
+    auto arm_of = [&](const std::string& msg) -> std::size_t {
+        double a = 0;
+        return json_number(msg, "arm", a) && a == 1.0 && arms > 1 ? 1 : 0;
+    };
 
     WsServer server;
     // All interfaces: the Mac reaches it through QEMU's port forward.
     if (!server.listen("0.0.0.0", static_cast<std::uint16_t>(port), dir)) {
         return 1;
     }
-    std::printf("SurgiSafe-RT QNX gateway on port %d (profile %s, deadline %.0f ms); "
-                "decisions by safety_monitor\n",
-                port, profile->name, profile->deadline_ns / 1e6);
+    std::printf("SurgiSafe-RT QNX gateway on port %d (profile %s, deadline %.0f ms, "
+                "%zu arm%s); decisions by safety_monitor\n",
+                port, profile->name, profile->deadline_ns / 1e6, arms,
+                arms > 1 ? "s" : "");
     std::fflush(stdout);
 
     std::uint64_t accepted = 0, stops = 0, last_accept_ns = 0;
@@ -205,13 +227,21 @@ int main(int argc, char** argv) {
     auto check_stop = [&](bool was_stopped, std::uint64_t at) {
         if (was_stopped || !view.stopped) return;
         ++stops;
-        char text[160];
+        // The move reply has no details: fetch which arm and what force.
+        monitor.simple(kStatusQuery, view);
+        char which[24] = "";
+        const int c = view.cause_arm;
+        if (arms > 1 && c >= 0) {
+            std::snprintf(which, sizeof which, " on the %s arm",
+                          arm_name(static_cast<std::size_t>(c)));
+        }
+        char text[200];
         if (view.reason == StopReason::WatchdogTimeout && last_accept_ns) {
             last_silence_ms = (at - last_accept_ns) / 1e6;
             std::snprintf(text, sizeof text,
-                          "SAFE_STOP by QNX safety_monitor: watchdog timeout "
+                          "SAFE_STOP by QNX safety_monitor: watchdog timeout%s "
                           "(seen %.1f ms after the last approved move)",
-                          last_silence_ms);
+                          which, last_silence_ms);
         } else if (view.reason == StopReason::OperatorInattentive) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: operator looked "
@@ -225,18 +255,25 @@ int main(int argc, char** argv) {
         } else if (view.reason == StopReason::ContactForce) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: contact force "
-                          "%.2f N (limit %.1f N)",
-                          view.force, env.max_contact_force_n);
+                          "%.2f N%s (limit %.1f N)",
+                          view.force[c >= 0 ? c : 0], which,
+                          env.max_contact_force_n);
+        } else if (view.reason == StopReason::ArmCollision) {
+            std::snprintf(text, sizeof text,
+                          "SAFE_STOP by QNX safety_monitor: the %s arm would "
+                          "come closer than %.1f to the other arm",
+                          arm_name(static_cast<std::size_t>(c >= 0 ? c : 0)),
+                          kDefaultArmSeparation);
         } else {
             std::snprintf(text, sizeof text,
-                          "SAFE_STOP by QNX safety_monitor: %s (cycle %u)",
-                          to_string(view.reason), last_cycle);
+                          "SAFE_STOP by QNX safety_monitor: %s%s (cycle %u)",
+                          to_string(view.reason), which, last_cycle);
         }
         notify("stop", text);
     };
 
     server.on_open = [&] {
-        server.send_text(envelope_json(env, period, "qnx"));
+        server.send_text(envelope_json(env, period, "qnx", arms, starts));
         notify("info", "Client connected to the QNX gateway");
     };
     server.on_message = [&](const std::string& msg) {
@@ -246,13 +283,13 @@ int main(int argc, char** argv) {
         if (cmd == "target") {
             double x = 0, y = 0;
             if (json_number(msg, "x", x) && json_number(msg, "y", y)) {
-                ctl.set_target(Point{x, y}, now);
+                ctls[arm_of(msg)].set_target(Point{x, y}, now);
             }
         } else if (cmd == "force") {
             double n = 0;
             if (json_number(msg, "n", n)) {
                 const bool was = view.stopped;
-                monitor.force(n, view);
+                monitor.force(arm_of(msg), n, view);
                 check_stop(was, now);
             }
         } else if (cmd == "attention") {
@@ -288,17 +325,19 @@ int main(int argc, char** argv) {
             double ms = 20;
             json_number(msg, "ms", ms);
             if (ms > 0 && ms <= 1000) {
-                ctl.freeze_for(static_cast<std::uint64_t>(ms * 1e6), now);
+                for (auto& ctl : ctls) {
+                    ctl.freeze_for(static_cast<std::uint64_t>(ms * 1e6), now);
+                }
                 notify("fault", "Injected gateway freeze: " +
                                     std::to_string(static_cast<int>(ms)) + " ms");
             }
         } else if (cmd == "kill") {
-            ctl.kill();
+            for (auto& ctl : ctls) ctl.kill();
             notify("fault", "Injected gateway crash (stops sending to QNX)");
         } else if (cmd == "rogue") {
             bool on = true;
             json_bool(msg, "on", on);
-            ctl.set_rogue(on);
+            for (auto& ctl : ctls) ctl.set_rogue(on);
             notify("fault", on ? "Gateway compromised: rogue commands to QNX"
                                : "Rogue commands off");
         } else if (cmd == "stress") {
@@ -330,26 +369,35 @@ int main(int argc, char** argv) {
         if (next_release + 100 * period < now) next_release = now + period;
 
         const bool was = view.stopped;
-        std::uint32_t cycle = 0;
-        Point proposal{};
         if (stress.expire(now)) notify("info", "CPU stress OFF (60 s limit)");
         const std::uint64_t t0 = now_ns();
-        if (!view.stopped && ctl.make_request(now, cycle, proposal)) {
-            last_cycle = cycle;
-            if (!monitor.move(cycle, proposal, view)) break;
+        // One proposal per arm, each checked by the monitor.
+        bool sent = false, link_ok = true;
+        for (std::size_t i = 0; i < arms && !view.stopped; ++i) {
+            std::uint32_t cycle = 0;
+            Point proposal{};
+            if (!ctls[i].make_request(now, cycle, proposal)) continue;
+            sent = true;
+            if (i == 0) last_cycle = cycle;
+            if (!monitor.move(i, cycle, proposal, view)) {
+                link_ok = false;
+                break;
+            }
             if (!view.stopped) {
                 ++accepted;
                 last_accept_ns = now;
             }
-        } else if (!monitor.simple(kStatusQuery, view)) {
-            break;
         }
+        if (!link_ok) break;
+        if (!sent && !monitor.simple(kStatusQuery, view)) break;
         const double decide_us = (now_ns() - t0) / 1e3;
         check_stop(was, now);
         if (was && !view.stopped) {
             // The operator reset the monitor (from the operator console):
-            // restart the controller where the arm is, at rest.
-            ctl.reset(view.position);
+            // restart the controllers where the arms are, at rest.
+            for (std::size_t i = 0; i < arms; ++i) {
+                ctls[i].reset(view.position[i]);
+            }
             last_accept_ns = 0;
             notify("info", "Operator reset on the QNX console: motion "
                            "re-enabled");
@@ -357,18 +405,31 @@ int main(int argc, char** argv) {
 
         Telemetry t;
         t.cycle = last_cycle;
-        t.position = view.position;
-        t.velocity = view.velocity;
-        t.target = ctl.target();
-        t.has_target = ctl.has_target();
+        t.n_arms = arms;
+        t.cause_arm = view.cause_arm;
+        bool all_holding = true;
+        for (std::size_t i = 0; i < arms; ++i) {
+            Telemetry::Arm& a = t.arm[i];
+            a.position = view.position[i];
+            a.velocity = view.velocity[i];
+            a.target = ctls[i].target();
+            a.has_target = ctls[i].has_target();
+            a.holding = ctls[i].holding();
+            a.force = view.force[i];
+            all_holding = all_holding && a.holding;
+        }
+        t.position = t.arm[0].position;
+        t.velocity = t.arm[0].velocity;
+        t.target = t.arm[0].target;
+        t.has_target = t.arm[0].has_target;
         t.stopped = view.stopped;
-        t.holding = ctl.holding();
+        t.holding = all_holding;
         t.reason = view.reason;
-        t.controller = ctl.mode();
+        t.controller = ctls[0].mode();
         t.accepted = accepted;
         t.stops = stops;
         t.silence_ms = last_silence_ms;
-        t.force = view.force;
+        t.force = std::max(view.force[0], arms > 1 ? view.force[1] : 0.0);
         t.decide_us = decide_us;
         t.late_us = late_us;
         t.stress = stress.running();

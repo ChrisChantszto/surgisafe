@@ -32,7 +32,10 @@ deploy)
     for f in "${files[@]}"; do
         [ -f "$f" ] || { echo "Missing $f (run make qnx-build)" >&2; exit 1; }
     done
-    ssh "${OPTS[@]}" -p "$PORT" root@127.0.0.1 "mkdir -p $DEST"
+    # A running program cannot be overwritten on QNX, and a demo left
+    # running would interfere with tests: stop any SurgiSafe processes.
+    ssh "${OPTS[@]}" -p "$PORT" root@127.0.0.1 \
+        "slay -f qnx_gateway safety_monitor operator_console controller 2>/dev/null; mkdir -p $DEST"
     scp -q "${OPTS[@]}" -P "$PORT" "${files[@]}" "root@127.0.0.1:$DEST/"
     scp -q -r "${OPTS[@]}" -P "$PORT" "$REPO/dashboard" "root@127.0.0.1:$DEST/"
     ssh "${OPTS[@]}" -p "$PORT" root@127.0.0.1 \

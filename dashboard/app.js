@@ -18,8 +18,15 @@ let env = null;          // Envelope from the server.
 let state = null;        // Latest telemetry.
 let ws = null;
 let mode = 'mouse';
-const trail = [];
+let armsMode = 1;           // How many arms the operator drives (1 or 2).
+const trails = [[], []];    // One path per arm.
 const TRAIL_MAX = 600;
+const ARM_LABEL = ['L', 'R'];
+const ARM_NAME = ['left', 'right'];
+// Bump with any change to the message protocol: a dashboard left open
+// from an older version reloads itself instead of driving the arms with
+// outdated code.
+const PROTOCOL = 3;
 
 // ---------------------------------------------------------------- network
 
@@ -36,7 +43,14 @@ function connect() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'envelope') {
+      if (msg.protocol !== PROTOCOL) {
+        log('fault', 'The server runs a different version: reloading this page');
+        setTimeout(() => location.reload(), 500);
+        return;
+      }
       env = msg;
+      $('arms-card').hidden = !(msg.n_arms > 1);
+      if (!(msg.n_arms > 1)) setArmsMode(1);
       const el = $('conn');
       el.textContent = msg.source === 'qnx'
         ? 'Connected · decisions by QNX 8.0 safety monitor'
@@ -60,8 +74,8 @@ function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 
-function sendTarget(p) {
-  if (p) send({ cmd: 'target', x: +p.x.toFixed(4), y: +p.y.toFixed(4) });
+function sendTarget(arm, p) {
+  if (p) send({ cmd: 'target', arm, x: +p.x.toFixed(4), y: +p.y.toFixed(4) });
 }
 
 function setConn(on) {
@@ -75,10 +89,12 @@ function setConn(on) {
 function onState(s) {
   const wasStopped = state && state.stopped;
   state = s;
-  if (!wasStopped || trail.length === 0) {
+  for (const [i, a] of armsOf(s).entries()) {
+    const trail = trails[i];
+    if (wasStopped && trail.length) continue;
     const last = trail[trail.length - 1];
-    if (!last || Math.hypot(last.x - s.x, last.y - s.y) > 1e-4) {
-      trail.push({ x: s.x, y: s.y });
+    if (!last || Math.hypot(last.x - a.x, last.y - a.y) > 1e-4) {
+      trail.push({ x: a.x, y: a.y });
       if (trail.length > TRAIL_MAX) trail.shift();
     }
   }
@@ -87,10 +103,11 @@ function onState(s) {
     const extra = s.reason === 'watchdog timeout' && s.silence_ms
       ? ` (${s.silence_ms.toFixed(1)} ms of silence)` : '';
     const why = REASON_TEXT[s.reason] ? ` ${REASON_TEXT[s.reason]}.` : '';
+    const armTxt = armsMode > 1 && s.cause_arm >= 0 ? ` (${ARM_NAME[s.cause_arm]} arm)` : '';
     const who = env && env.source === 'qnx'
       ? 'until the operator types r + Enter in the QNX operator console'
       : 'until operator reset';
-    setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${extra}.${why} Probe lifted; motion latched off ${who}.`);
+    setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${armTxt}${extra}.${why} ${armsMode > 1 ? 'Both probes lifted' : 'Probe lifted'}; motion latched off ${who}.`);
   } else if (s.att_on && !s.att_ok) {
     const limit = (env && env.attention_limit_ms) || 3000;
     setStatus('hold', 'HOLD: operator looking away',
@@ -128,6 +145,7 @@ const REASON_TEXT = {
   'invalid sequence': 'Commands arrived out of order (replayed or skipped)',
   'operator inattentive': 'The operator looked away from the screen for too long',
   'attention sensor silent': 'The eye-tracking sensor stopped reporting (camera or page frozen)',
+  'arm collision': 'The two arms would have come too close to each other',
 };
 
 // Freeze long enough to pass the watchdog deadline (15 ms on hardware,
@@ -142,7 +160,9 @@ function updateForce(s) {
   const f = s.force || 0;
   if (f > 0) forceSeen = true;
   const span = env.max_force * 2;  // Bar shows 0 to twice the limit.
-  $('force-val').textContent = `${f.toFixed(1)} N / limit ${env.max_force.toFixed(1)} N`;
+  const per = s.n_arms > 1 && armsMode > 1
+    ? ` (L ${s.arms[0].force.toFixed(1)} · R ${s.arms[1].force.toFixed(1)})` : '';
+  $('force-val').textContent = `${f.toFixed(1)} N${per} / limit ${env.max_force.toFixed(1)} N`;
   $('force-fill').style.width = `${Math.min(100, (f / span) * 100)}%`;
   $('force-fill').style.background = f > env.max_force ? '#e5534b' : f > 0.6 * env.max_force ? '#f0a33a' : '#2fb38a';
   $('force-limit').style.left = '50%';
@@ -246,77 +266,180 @@ function draw() {
 
   if (!state) return;
 
-  // Trail.
-  if (trail.length > 1) {
+  const arms = armsOf(state);
+  arms.forEach((a, i) => {
+    const parked = i >= armsMode;  // Not driven: holds where it is.
+    const trail = trails[i];
+    // Path.
+    if (!parked && trail.length > 1) {
+      ctx.beginPath();
+      trail.forEach((p, k) => {
+        const q = toPx(p);
+        k ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y);
+      });
+      ctx.strokeStyle = 'rgba(47, 179, 138, 0.45)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    // Target.
+    if (!parked && a.has_target) {
+      const t = toPx({ x: a.tx, y: a.ty });
+      ctx.strokeStyle = '#5aa9e6';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(t.x - 9, t.y); ctx.lineTo(t.x + 9, t.y);
+      ctx.moveTo(t.x, t.y - 9); ctx.lineTo(t.x, t.y + 9);
+      ctx.stroke();
+    }
+    const p = toPx(a);
+    // Keep-out ring: the other arm may not come closer than this.
+    if (arms.length > 1 && env.min_sep) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, env.min_sep * scale(), 0, Math.PI * 2);
+      ctx.setLineDash([3, 5]);
+      ctx.strokeStyle = 'rgba(139, 154, 165, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    // Tip.
+    const color = parked ? '#6b7680'
+      : state.stopped ? '#e5534b' : a.holding ? '#f0a33a' : '#2fb38a';
+    if (state.stopped && !parked) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 18, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(229, 83, 75, 0.6)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
     ctx.beginPath();
-    trail.forEach((p, i) => {
-      const q = toPx(p);
-      i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y);
-    });
-    ctx.strokeStyle = 'rgba(47, 179, 138, 0.45)';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-  }
+    ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    // Velocity indicator.
+    const vp = toPx({ x: a.x + a.vx * 8, y: a.y + a.vy * 8 });
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(vp.x, vp.y);
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+    // Label.
+    if (arms.length > 1) {
+      ctx.fillStyle = parked ? '#6b7680' : '#e6edf1';
+      ctx.font = '600 12px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(parked ? `${ARM_LABEL[i]} (parked)` : ARM_LABEL[i], p.x, p.y - 14);
+    }
+  });
 
-  // Target.
-  if (state.has_target) {
-    const t = toPx({ x: state.tx, y: state.ty });
-    ctx.strokeStyle = '#5aa9e6';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(t.x - 9, t.y); ctx.lineTo(t.x + 9, t.y);
-    ctx.moveTo(t.x, t.y - 9); ctx.lineTo(t.x, t.y + 9);
-    ctx.stroke();
-  }
+  drawAttentionBanner();
+}
 
-  // Tip.
-  const p = toPx(state);
-  const color = state.stopped ? '#e5534b' : state.holding ? '#f0a33a' : '#2fb38a';
-  if (state.stopped) {
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 18, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(229, 83, 75, 0.6)';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-  }
-  ctx.beginPath();
-  ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
-  ctx.fillStyle = color;
-  ctx.fill();
+// The arms in a state message (older single-arm servers send no list).
+function armsOf(s) {
+  if (s.arms && s.arms.length) return s.arms;
+  return [{ x: s.x, y: s.y, vx: s.vx, vy: s.vy, tx: s.tx, ty: s.ty,
+    has_target: s.has_target, holding: s.holding, force: s.force }];
+}
 
-  // Velocity indicator.
-  const v = { x: state.x + state.vx * 8, y: state.y + state.vy * 8 };
-  const vp = toPx(v);
-  ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(vp.x, vp.y);
-  ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+// A banner across the workspace whenever eye tracking holds or stops the
+// arms, so it cannot be missed.
+function drawAttentionBanner() {
+  if (!attention.on) return;
+  const s = state || {};
+  let text = null, bg = null;
+  const limit = (env && env.attention_limit_ms) || 3000;
+  if (s.stopped && (s.reason === 'operator inattentive' || s.reason === 'attention sensor silent')) {
+    text = s.reason === 'operator inattentive'
+      ? 'STOPPED: operator looked away too long' : 'STOPPED: eye tracking went silent';
+    bg = 'rgba(229, 83, 75, 0.92)';
+  } else if (!attention.ready) {
+    text = 'Eye tracking starting: allow the camera. Arms will not move yet.';
+    bg = 'rgba(90, 169, 230, 0.92)';
+  } else if (!attention.attentive && !s.stopped) {
+    const away = s.att_on ? s.away_ms || 0 : 0;
+    const left = Math.max(0, (limit - away) / 1000);
+    text = `LOOKING AWAY (${attention.why || 'not detected'}): arms holding · stop in ${left.toFixed(1)} s`;
+    bg = 'rgba(240, 163, 58, 0.94)';
+  }
+  if (!text) return;
+  const h = 44;
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, h);
+  ctx.fillStyle = '#10161b';
+  ctx.font = '600 15px -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(text, canvas.width / 2, h / 2 + 5);
+  if (bg.startsWith('rgba(240')) {
+    // Countdown bar under the text.
+    const away = s.att_on ? s.away_ms || 0 : 0;
+    ctx.fillStyle = '#e5534b';
+    ctx.fillRect(0, h - 4, canvas.width * Math.min(1, away / limit), 4);
+  }
 }
 
 // --------------------------------------------------------- planner: mouse
 
-let mouseTarget = null;
+// The mouse drives the left arm; with two arms, hold Shift to drive the
+// right arm instead (the other arm holds still).
+const mouseTargets = [null, null];
 canvas.addEventListener('mousemove', (e) => {
   if (!env || mode !== 'mouse') return;
   const r = canvas.getBoundingClientRect();
   const px = (e.clientX - r.left) * (canvas.width / r.width);
   const py = (e.clientY - r.top) * (canvas.height / r.height);
-  mouseTarget = toWorld(px, py);
+  const arm = armsMode > 1 && e.shiftKey ? 1 : 0;
+  mouseTargets[arm] = toWorld(px, py);
+  mouseTargets[1 - arm] = null;
 });
-canvas.addEventListener('mouseleave', () => { mouseTarget = null; });
+canvas.addEventListener('mouseleave', () => { mouseTargets[0] = mouseTargets[1] = null; });
 
 // ------------------------------------------------------ planner: autopilot
 
 // A simple "AI" planner that orbits a safe region. The "with error" variant
 // lets its orbit drift toward the no-go zone, as a planning bug would.
 let autoStart = 0;
-function autopilotTarget(drift) {
+function autopilotTarget(drift, arm = 0) {
   const t = (performance.now() - autoStart) / 1000;
+  const w = (2 * Math.PI) / 8;
+  if (armsMode > 1) {
+    // Two arms sweep their own side. The buggy version lets the right
+    // arm's sweep drift into the left arm's side: an arm collision.
+    const k = drift ? Math.min(1, t / 20) : 0;
+    const c = arm === 0 ? { x: 2.1, y: 2.6 } : { x: 6.2 - k * 3.4, y: 2.6 };
+    const r = 1.2, ph = arm === 0 ? 0 : Math.PI;
+    return { x: c.x + r * Math.cos(w * t + ph), y: c.y + r * Math.sin(w * t + ph) };
+  }
   let cx = 2.8, cy = 2.8;
   if (drift) {
     const k = Math.min(1, t / 20);  // Drifts over about 20 s.
     cx += k * 2.2; cy += k * 2.2;
   }
-  const r = 1.8, w = (2 * Math.PI) / 8;
+  const r = 1.8;
   return { x: cx + r * Math.cos(w * t), y: cy + r * Math.sin(w * t) };
+}
+
+// A well-behaved AI keeps its arms apart by itself. The buggy autopilot
+// skips this, which is what the QNX separation rule (SR-12) is there to
+// catch. Clearance leaves room for both arms to brake (about 0.23 units
+// each at full speed) before the monitor's limit, env.min_sep.
+const AVOID_CLEARANCE = 1.6;   // units: keep at least this far apart
+const AVOID_ESCAPE = 1.2;      // units: already closer than this, back off
+const AVOID_LOOKAHEAD = 0.5;   // units of path checked ahead
+function politeTarget(arm, target) {
+  const arms = state ? armsOf(state) : [];
+  if (armsMode < 2 || arms.length < 2 || !target) return target;
+  const me = arms[arm], other = arms[1 - arm];
+  const ox = me.x - other.x, oy = me.y - other.y;
+  const now = Math.hypot(ox, oy);
+  if (now < AVOID_ESCAPE && now > 1e-6) {
+    // Too close (e.g. right after a reset): move straight away first.
+    return { x: me.x + (ox / now) * 0.6, y: me.y + (oy / now) * 0.6 };
+  }
+  const dx = target.x - me.x, dy = target.y - me.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-6) return target;
+  const k = Math.min(1, AVOID_LOOKAHEAD / d);
+  const next = Math.hypot(me.x + dx * k - other.x, me.y + dy * k - other.y);
+  // Wait while the next bit of path would bring us closer than allowed.
+  return next < AVOID_CLEARANCE && next < now ? { x: me.x, y: me.y } : target;
 }
 
 // ------------------------------------- camera: hand tracking + attention
@@ -335,7 +458,7 @@ let visionPromise = null;
 let handLandmarker = null;
 let faceLandmarker = null;
 let stream = null;
-let handTarget = null;
+const handTargets = [null, null];
 let lastVideoTime = -1;
 let frameLoopRunning = false;
 
@@ -383,7 +506,7 @@ async function startHand() {
       handLandmarker = await vision.HandLandmarker.createFromOptions(files, {
         baseOptions: { modelAssetPath: HAND_MODEL, delegate: 'GPU' },
         runningMode: 'VIDEO',
-        numHands: 1,
+        numHands: 2,
       });
     }
     await ensureCamera();
@@ -394,7 +517,7 @@ async function startHand() {
 }
 
 function stopHand() {
-  handTarget = null;
+  handTargets[0] = handTargets[1] = null;
   releaseCamera();
 }
 
@@ -415,10 +538,10 @@ function frameLoop() {
 
 function trackHand(video, octx, overlay, t) {
   const res = handLandmarker.detectForVideo(video, t);
-  if (res.landmarks && res.landmarks.length) {
-    const lm = res.landmarks[0];
+  const hands = [];
+  for (const lm of res.landmarks || []) {
+    octx.fillStyle = 'rgba(90, 169, 230, 0.8)';
     for (const p of lm) {
-      octx.fillStyle = 'rgba(90, 169, 230, 0.8)';
       octx.fillRect(p.x * overlay.width - 2, p.y * overlay.height - 2, 4, 4);
     }
     const tip = lm[8];  // Index fingertip.
@@ -431,14 +554,26 @@ function trackHand(video, octx, overlay, t) {
     // whole workspace is reachable without leaving the camera's view.
     const u = Math.min(1, Math.max(0, ((1 - tip.x) - 0.1) / 0.8));
     const v = Math.min(1, Math.max(0, ((1 - tip.y) - 0.1) / 0.8));
-    handTarget = {
-      x: env.min_x + u * (env.max_x - env.min_x),
-      y: env.min_y + v * (env.max_y - env.min_y),
-    };
-    if (!attention.on) cameraMsg('');
-  } else {
-    handTarget = null;  // No hand: stop sending, controller will hold.
-    if (!attention.on) cameraMsg('No hand detected: holding');
+    hands.push({
+      u,
+      p: { x: env.min_x + u * (env.max_x - env.min_x), y: env.min_y + v * (env.max_y - env.min_y) },
+    });
+  }
+  // Which hand steers which arm: by where it is on screen, not by
+  // MediaPipe's left/right label (that depends on camera mirroring).
+  handTargets[0] = handTargets[1] = null;
+  hands.sort((a, b) => a.u - b.u);
+  if (armsMode > 1 && hands.length >= 2) {
+    handTargets[0] = hands[0].p;
+    handTargets[1] = hands[hands.length - 1].p;
+  } else if (hands.length) {
+    const arm = armsMode > 1 && hands[0].u >= 0.5 ? 1 : 0;
+    handTargets[arm] = hands[0].p;
+  }
+  if (!attention.on) {
+    const want = armsMode > 1 ? 'Show both hands: left hand = left arm, right hand = right arm'
+      : 'Show one hand; your index fingertip is the target';
+    cameraMsg(hands.length ? '' : `No hand detected: holding. ${want}`);
   }
 }
 
@@ -699,13 +834,22 @@ function renderAttention() {
 setInterval(() => {
   if (!env) return;
   if (attention.on && !attention.attentive) return;
-  if (mode === 'mouse') sendTarget(mouseTarget);
-  else if (mode === 'hand') sendTarget(handTarget);
-  else if (mode === 'auto') sendTarget(autopilotTarget(false));
-  else if (mode === 'drift') sendTarget(autopilotTarget(true));
+  for (let arm = 0; arm < armsMode; arm++) {
+    if (mode === 'mouse') sendTarget(arm, mouseTargets[arm]);
+    else if (mode === 'hand') sendTarget(arm, handTargets[arm]);
+    else if (mode === 'auto') sendTarget(arm, politeTarget(arm, autopilotTarget(false, arm)));
+    else if (mode === 'drift') sendTarget(arm, autopilotTarget(true, arm));
+  }
 }, 33);
 
 // ----------------------------------------------------------------- controls
+
+const hints2 = {
+  mouse: 'Move the mouse to steer the left arm; hold Shift to steer the right arm.',
+  hand: 'Show both hands: your left hand steers the left arm, your right hand the right arm.',
+  auto: 'The AI scans with both arms, each on its own side.',
+  drift: 'The AI has a bug: the right arm drifts toward the left arm. QNX stops both before they collide.',
+};
 
 const hints = {
   mouse: 'Move the mouse over the patient. The probe follows, within the limits.',
@@ -714,14 +858,14 @@ const hints = {
   drift: 'The AI has a planning bug: its sweep slowly drifts toward the surgical wound.',
 };
 
-document.querySelectorAll('.segmented button').forEach((b) => {
+document.querySelectorAll('#mode-select button').forEach((b) => {
   b.addEventListener('click', () => {
     mode = b.dataset.mode;
-    document.querySelectorAll('.segmented button').forEach((o) => {
+    document.querySelectorAll('#mode-select button').forEach((o) => {
       o.classList.toggle('active', o === b);
       o.setAttribute('aria-checked', o === b ? 'true' : 'false');
     });
-    $('mode-hint').textContent = hints[mode];
+    $('mode-hint').textContent = (armsMode > 1 ? hints2 : hints)[mode];
     autoStart = performance.now();
     if (mode === 'hand') startHand(); else stopHand();
   });
@@ -736,6 +880,22 @@ document.querySelectorAll('[data-fault]').forEach((b) => {
   });
 });
 
+function setArmsMode(n) {
+  armsMode = n;
+  document.querySelectorAll('#arms-select button').forEach((b) => {
+    const on = +b.dataset.arms === n;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  $('mode-hint').textContent = (armsMode > 1 ? hints2 : hints)[mode];
+  mouseTargets[1] = handTargets[1] = null;
+  trails[1].length = 0;
+  autoStart = performance.now();
+}
+document.querySelectorAll('#arms-select button').forEach((b) => {
+  b.addEventListener('click', () => setArmsMode(+b.dataset.arms));
+});
+
 $('att-toggle').addEventListener('change', (e) => {
   if (env && env.attention_required) { e.target.checked = true; return; }
   if (e.target.checked) startAttention(); else stopAttention();
@@ -744,7 +904,7 @@ $('att-download').addEventListener('click', downloadAttentionLog);
 
 $('reset').addEventListener('click', () => {
   send({ cmd: 'reset' });
-  trail.length = 0;
+  trails[0].length = trails[1].length = 0;
   autoStart = performance.now();  // Restart the autopilot's plan.
 });
 

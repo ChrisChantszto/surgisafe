@@ -29,7 +29,7 @@ that has the final say over every move.
 A remote sonographer scans a patient through a simulated robot arm. They
 steer the ultrasound probe with their mouse or with hand gestures (webcam
 hand tracking), or let an AI auto-scan. Every 10 ms the controller proposes
-one small step. A QNX process, `safety_monitor`, checks it against eight
+one small step. A QNX process, `safety_monitor`, checks it against nine
 rules before the arm may move:
 
 - deadline met;
@@ -39,7 +39,8 @@ rules before the arm may move:
 - no sudden jerk;
 - commands in order;
 - probe force at most 5 N;
-- the operator is watching the screen.
+- the operator is watching the screen;
+- with two arms (one per hand), the arms stay at least 5 cm apart.
 
 The last rule uses webcam eye and head tracking. If the operator looks away,
 the arm holds. If they don't look back within 3 s, or the tracker stops
@@ -79,7 +80,7 @@ approved, and reports the real contact force back to QNX.
   refuses other sites' pages (cross-site WebSocket hijacking, DNS
   rebinding). See `SECURITY.md`.
 - **Portable core:** the rules live in plain C++ (`safety_core.cpp`) with
-  76 unit and randomized property tests. The tests run on the Mac, in
+  86 unit and randomized property tests. The tests run on the Mac, in
   GitHub CI and on the QNX target.
 - **Around it:** a browser dashboard (MediaPipe hand tracking, AI
   auto-scan, fault buttons, timing chart); a MuJoCo arm with inverse
@@ -103,7 +104,7 @@ approved, and reports the real contact force back to QNX.
 
 ### Accomplishments that we're proud of
 
-- 76/76 tests and 112/112 fault-scenario runs pass on QNX 8.0.
+- 86/86 tests and 112/112 fault-scenario runs pass on QNX 8.0.
 - A threat model where a hacked AI or gateway can stop the arm but never
   restart it: enforced with QNX client credentials, not just the UI.
 - Real QNX makes every live safety decision for a physics-simulated arm:
@@ -187,7 +188,7 @@ stall), click Operator reset and record that scene again.
 | 1:25–1:40 | Reset, then **Crash the controller**; point at `WATCHDOG TIMEOUT: SAFE_STOP` in the terminal | "If the controller crashes, or the network freezes, nothing arrives at all. A QNX timer notices the silence and stops the arm on its own. That's the monitor's own message, here." |
 | 1:40–2:05 | Reset, tick eye tracking, AI auto-scan; look away 1 s (HOLD with countdown), look back (resumes), look away 3 s (stop) | "The operator has to be watching. When I look away, the arm holds. If I don't look back within three seconds, QNX stops it. It's the same idea as driver monitoring in a car. Blink rate and eye closure are logged for fatigue analysis, but they never control the arm." |
 | 2:05–2:30 | Reset, AI auto-scan, **Stress the CPU (60 s)**; show the shaded band, then cut to the table | "Why QNX? I'll fill every CPU with busy work at low priority. The safety monitor runs at higher priority, so QNX always runs it first. A full minute at 100% load, and not a single false stop." |
-| 2:30–2:50 | Scroll the README on GitHub: the "Where QNX is used" table and the results | "Everything is built with the QNX SDP 8.0 toolchain and runs on QNX 8.0 in QEMU. Seventy-six tests and a hundred and twelve fault runs pass on QNX. Our timing comes from emulation, so real hardware is our next step. AI proposes, QNX decides." |
+| 2:30–2:50 | Scroll the README on GitHub: the "Where QNX is used" table and the results | "Everything is built with the QNX SDP 8.0 toolchain and runs on QNX 8.0 in QEMU. Eighty-six tests and a hundred and twelve fault runs pass on QNX. Our timing comes from emulation, so real hardware is our next step. AI proposes, QNX decides." |
 
 ### Tips
 

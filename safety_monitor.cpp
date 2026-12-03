@@ -1,3 +1,4 @@
+#include "arm_system.hpp"
 #include "protocol.hpp"
 #include "safety_core.hpp"
 
@@ -30,17 +31,29 @@ union ReceiveBuffer {
     AttentionReport attention;
 };
 
-MonitorStatus status_of(const SafetyCore& core, std::uint64_t now_ns) {
+MonitorStatus status_of(const ArmSystem& sys, std::uint64_t now_ns) {
+    const SafetyCore& left = sys.arm(0);
+    const SafetyCore& right = sys.arm(sys.arms() > 1 ? 1 : 0);
     const std::uint32_t attention =
-        (core.attention_enabled() ? kAttentionEnabled : 0u) |
-        (core.operator_attentive() ? kAttentionAttentive : 0u);
-    return MonitorStatus{core.stopped() ? 1 : 0,
-                         static_cast<std::int32_t>(core.stop_reason()),
-                         core.position().x, core.position().y,
-                         core.last_force(), core.expected_cycle(),
-                         core.armed() ? 1u : 0u, attention,
-                         static_cast<std::uint32_t>(
-                             core.inattentive_ns(now_ns) / 1000000ULL)};
+        (sys.attention_enabled() ? kAttentionEnabled : 0u) |
+        (sys.operator_attentive() ? kAttentionAttentive : 0u);
+    MonitorStatus st{};
+    st.stopped = sys.stopped() ? 1 : 0;
+    st.reason = static_cast<std::int32_t>(sys.stop_reason());
+    st.x = left.position().x;
+    st.y = left.position().y;
+    st.last_force = left.last_force();
+    st.expected_cycle = left.expected_cycle();
+    st.armed = left.armed() ? 1u : 0u;
+    st.attention = attention;
+    st.inattentive_ms =
+        static_cast<std::uint32_t>(sys.inattentive_ns(now_ns) / 1000000ULL);
+    st.arms = static_cast<std::int32_t>(sys.arms());
+    st.cause_arm = sys.cause_arm();
+    st.x1 = right.position().x;
+    st.y1 = right.position().y;
+    st.last_force1 = right.last_force();
+    return st;
 }
 
 // Who sent a message: pid and effective uid, from the QNX kernel (the
@@ -124,14 +137,21 @@ int main(int argc, char** argv) {
     //                        cannot be switched off by any message
     //   --operator-uid N     only processes running as this user may reset
     //                        a safe stop (default 0, root)
+    //   --arms 1|2           one arm (default; starts at 0,0) or two arms
+    //                        (left starts at 1,1, right at 7,1; SR-12)
     const TimingProfile* profile = &hardware_profile();
     bool require_attention = false;
     uid_t operator_uid = 0;
+    std::size_t arms = 1;
     for (int i = 1; i < argc; ++i) {
         bool ok = true;
         if (std::strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             profile = find_timing_profile(argv[++i]);
             ok = profile != nullptr;
+        } else if (std::strcmp(argv[i], "--arms") == 0 && i + 1 < argc) {
+            const char* v = argv[++i];
+            ok = (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0);
+            arms = v[0] == '2' ? 2 : 1;
         } else if (std::strcmp(argv[i], "--require-attention") == 0) {
             require_attention = true;
         } else if (std::strcmp(argv[i], "--operator-uid") == 0 && i + 1 < argc) {
@@ -145,7 +165,8 @@ int main(int argc, char** argv) {
         if (!ok) {
             std::fprintf(stderr,
                          "Usage: %s [--profile hardware|qemu] "
-                         "[--require-attention] [--operator-uid N]\n",
+                         "[--require-attention] [--operator-uid N] "
+                         "[--arms 1|2]\n",
                          argv[0]);
             return 2;
         }
@@ -166,11 +187,14 @@ int main(int argc, char** argv) {
 
     Envelope envelope = default_envelope(*profile);
     envelope.attention_required = require_attention;
-    SafetyCore core(envelope);
-    std::printf("Safety monitor ready (profile %s, deadline %.0f ms%s); "
-                "reset only from uid %d and never from the controller; "
-                "awaiting controller\n",
-                profile->name, profile->deadline_ns / 1e6,
+    const Point one_arm[1] = {{0.0, 0.0}};
+    const Point two_arms[2] = {{1.0, 1.0}, {7.0, 1.0}};
+    ArmSystem core(envelope, arms, arms == 2 ? two_arms : one_arm);
+    std::printf("Safety monitor ready (profile %s, deadline %.0f ms, %zu "
+                "arm%s%s); reset only from uid %d and never from the "
+                "controller; awaiting controller\n",
+                profile->name, profile->deadline_ns / 1e6, arms,
+                arms == 2 ? "s, min separation 1.0" : "",
                 require_attention ? ", operator attention REQUIRED" : "",
                 static_cast<int>(operator_uid));
     // The process that sends moves (the untrusted controller/gateway).
@@ -187,10 +211,16 @@ int main(int argc, char** argv) {
     };
     auto report_new_stop = [&](bool was_stopped) {
         if (was_stopped || !core.stopped()) return;
+        char which[24] = "";
+        if (core.arms() > 1 && core.cause_arm() >= 0) {
+            std::snprintf(which, sizeof which, " (%s arm)",
+                          arm_name(static_cast<std::size_t>(core.cause_arm())));
+        }
         if (core.stop_reason() == StopReason::WatchdogTimeout) {
-            std::puts("WATCHDOG TIMEOUT: SAFE_STOP");
+            std::printf("WATCHDOG TIMEOUT: SAFE_STOP%s\n", which);
         } else {
-            std::printf("%s: SAFE_STOP\n", to_string(core.stop_reason()));
+            std::printf("%s: SAFE_STOP%s\n", to_string(core.stop_reason()),
+                        which);
         }
     };
 
@@ -244,10 +274,15 @@ int main(int argc, char** argv) {
             }
             const bool was_stopped = core.stopped();
             if (message.type == kForceReport) {
-                core.on_force(message.force.newtons);
+                core.on_force(message.force.arm, message.force.newtons);
                 if (!was_stopped && core.stopped()) {
-                    std::printf("CONTACT FORCE %.2f N: SAFE_STOP\n",
-                                message.force.newtons);
+                    std::printf("CONTACT FORCE %.2f N: SAFE_STOP%s\n",
+                                message.force.newtons,
+                                core.arms() > 1
+                                    ? (message.force.arm == 0
+                                           ? " (left arm)"
+                                           : " (right arm)")
+                                    : "");
                 }
             } else if (message.type == kResetRequest) {
                 // Only the operator may clear a safe stop: a process
@@ -265,9 +300,9 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (was_stopped) {
-                    // Operator reset: a fresh core at the current position;
-                    // the watchdog re-arms with the next accepted move.
-                    core = SafetyCore(core.envelope(), core.position());
+                    // Operator reset: fresh cores where the arms are; the
+                    // watchdog re-arms with the next accepted move.
+                    core.reset();
                     std::puts("OPERATOR RESET: motion re-enabled");
                 }
             } else {
@@ -317,7 +352,7 @@ int main(int argc, char** argv) {
         const bool was_stopped = core.stopped();
         const MoveRequest& req = message.request;
         const Decision decision =
-            core.on_request(req.cycle, Point{req.x, req.y}, now);
+            core.on_request(req.arm, req.cycle, Point{req.x, req.y}, now);
 
         // Re-arm before replying, so the controller's next cycle is always
         // covered by the new deadline.
@@ -329,7 +364,7 @@ int main(int argc, char** argv) {
         const bool permitted = decision.permitted && !core.stopped();
         const MoveReply reply{permitted ? 1 : 0,
                               static_cast<std::int32_t>(core.stop_reason()),
-                              core.position().x, core.position().y};
+                              decision.actual.x, decision.actual.y};
         if (MsgReply(rcvid, EOK, &reply, sizeof(reply)) == -1) {
             std::perror("MsgReply");
         }

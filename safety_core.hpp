@@ -99,6 +99,7 @@ enum class StopReason : std::int32_t {
     ContactForce = 8,     // Force sensor above the limit (or invalid).
     OperatorInattentive = 9,    // Operator looked away for too long.
     AttentionSensorSilent = 10, // Attention sensor stopped reporting.
+    ArmCollision = 11,          // Two arms would come closer than allowed.
 };
 
 const char* to_string(StopReason reason);
@@ -144,6 +145,10 @@ public:
 
     // The monitor could not enforce its checks (e.g. failed to arm a timer).
     void on_fault();
+
+    // Latches a stop decided outside this core: another arm of the same
+    // system stopped, or two arms would collide (see ArmSystem).
+    void stop_by(StopReason reason) { latch(reason); }
 
     // A reading from the instrument's contact-force sensor, in newtons.
     // Latches ContactForce if it exceeds the limit or is not a valid number
