@@ -62,7 +62,7 @@ inline bool json_bool(const std::string& s, const char* key, bool& out) {
 // `source` names who makes the safety decisions ("mac-sim" or "qnx").
 // Version of the dashboard protocol. The dashboard reloads itself when the
 // server's version differs from its own (dashboard/app.js PROTOCOL).
-constexpr int kProtocolVersion = 3;
+constexpr int kProtocolVersion = 5;
 
 // `arms`, `starts` and `min_sep` describe the arm system (SR-12).
 inline std::string envelope_json(const Envelope& env, std::uint64_t period_ns,
@@ -153,6 +153,14 @@ struct Telemetry {
     };
     std::size_t n_arms = 1;
     int cause_arm = -1;
+    // Restart after a stop: countdown and pending dashboard request.
+    std::uint32_t reset_in_ms = 0;
+    bool reset_requested = false;
+    // Real-time evidence: reaction to a missed deadline (us, -1 = none) and
+    // the longest gap between approved moves in this cycle (ms).
+    int reaction_us = -1;
+    double gap_ms = 0.0;
+    int stress_priority = 5;
     Arm arm[kMaxArms];
 };
 
@@ -183,7 +191,9 @@ inline std::string state_json(const Telemetry& t) {
         "\"stress_threads\":%d,\"stress_low_prio\":%s,"
         "\"stress_mops\":%.1f,\"stress_left\":%.1f,"
         "\"att_on\":%s,\"att_ok\":%s,\"away_ms\":%.0f,"
-        "\"n_arms\":%zu,\"cause_arm\":%d,\"arms\":[",
+        "\"n_arms\":%zu,\"cause_arm\":%d,\"reset_in_ms\":%u,"
+        "\"reset_req\":%s,\"reaction_us\":%d,\"gap_ms\":%.3f,"
+        "\"stress_prio\":%d,\"arms\":[",
         t.cycle, t.position.x, t.position.y, t.velocity.x, t.velocity.y,
         t.target.x, t.target.y, t.has_target ? "true" : "false",
         t.stopped ? "true" : "false", to_string(t.reason),
@@ -193,7 +203,9 @@ inline std::string state_json(const Telemetry& t) {
         t.decide_us, t.late_us, t.stress ? "true" : "false", t.stress_threads,
         t.stress_low_prio ? "true" : "false", t.stress_mops, t.stress_left_s,
         t.attention_enabled ? "true" : "false", t.attentive ? "true" : "false",
-        t.inattentive_ms, t.n_arms, t.cause_arm);
+        t.inattentive_ms, t.n_arms, t.cause_arm, t.reset_in_ms,
+        t.reset_requested ? "true" : "false", t.reaction_us, t.gap_ms,
+        t.stress_priority);
     return std::string(buf) + arms + "]}";
 }
 

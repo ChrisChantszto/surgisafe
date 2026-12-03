@@ -123,6 +123,14 @@ void ArmSystem::reset() {
     propagate(-1);
 }
 
+std::int64_t ArmSystem::reaction_ns() const {
+    if (cause_arm_ >= 0) return cores_[static_cast<std::size_t>(cause_arm_)].reaction_ns();
+    for (std::size_t i = 0; i < count_; ++i) {
+        if (cores_[i].reaction_ns() >= 0) return cores_[i].reaction_ns();
+    }
+    return -1;
+}
+
 bool ArmSystem::timer_should_run() const {
     for (std::size_t i = 0; i < count_; ++i) {
         if (cores_[i].timer_should_run()) return true;

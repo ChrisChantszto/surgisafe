@@ -6,6 +6,7 @@
 #include <sys/iomsg.h>
 #include <sys/neutrino.h>
 #include <sys/siginfo.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -31,7 +32,14 @@ union ReceiveBuffer {
     AttentionReport attention;
 };
 
-MonitorStatus status_of(const ArmSystem& sys, std::uint64_t now_ns) {
+// A reset the operator has confirmed, waiting for its countdown to end.
+struct PendingReset {
+    std::uint64_t at_ns = 0;   // 0 = none.
+    bool requested = false;    // The dashboard asked; the operator hasn't confirmed.
+};
+
+MonitorStatus status_of(const ArmSystem& sys, const PendingReset& reset,
+                        std::uint64_t now_ns) {
     const SafetyCore& left = sys.arm(0);
     const SafetyCore& right = sys.arm(sys.arms() > 1 ? 1 : 0);
     const std::uint32_t attention =
@@ -53,6 +61,12 @@ MonitorStatus status_of(const ArmSystem& sys, std::uint64_t now_ns) {
     st.x1 = right.position().x;
     st.y1 = right.position().y;
     st.last_force1 = right.last_force();
+    st.reset_in_ms = reset.at_ns > now_ns
+                         ? static_cast<std::uint32_t>((reset.at_ns - now_ns) / 1000000ULL) + 1
+                         : 0;
+    st.flags = reset.requested ? kFlagResetRequested : 0u;
+    const std::int64_t r = sys.reaction_ns();
+    st.reaction_us = r < 0 ? -1 : static_cast<std::int32_t>(std::min<std::int64_t>(r / 1000, INT32_MAX));
     return st;
 }
 
@@ -203,11 +217,30 @@ int main(int argc, char** argv) {
 
     // Keeps the timer aimed at the earliest active deadline (heartbeat or
     // operator attention). Called after every event that can move one.
+    PendingReset reset;
+    // Keeps the timer aimed at the earliest of: the arms' heartbeat and
+    // attention deadlines, and the end of a restart countdown.
     auto rearm = [&] {
-        if (core.timer_should_run()) {
-            if (!watchdog.arm_at(core.next_deadline_ns())) core.on_fault();
+        std::uint64_t next = UINT64_MAX;
+        if (core.timer_should_run()) next = core.next_deadline_ns();
+        if (reset.at_ns) next = std::min(next, reset.at_ns);
+        if (next == UINT64_MAX) {
+            watchdog.disarm();
+        } else if (!watchdog.arm_at(next)) {
+            core.on_fault();
+            reset.at_ns = 0;
+            watchdog.disarm();
         }
-        if (!core.timer_should_run()) watchdog.disarm();
+    };
+    // Ends a restart countdown that has run out.
+    auto finish_reset = [&](std::uint64_t now_ns) {
+        if (!reset.at_ns || now_ns < reset.at_ns) return;
+        reset = PendingReset{};
+        if (core.stopped()) {
+            core.reset();
+            std::puts("OPERATOR RESET: motion re-enabled");
+            std::fflush(stdout);
+        }
     };
     auto report_new_stop = [&](bool was_stopped) {
         if (was_stopped || !core.stopped()) return;
@@ -216,11 +249,19 @@ int main(int argc, char** argv) {
             std::snprintf(which, sizeof which, " (%s arm)",
                           arm_name(static_cast<std::size_t>(core.cause_arm())));
         }
+        // The number that matters for a real-time safety layer: how long
+        // after the deadline it reacted.
+        char reacted[64] = "";
+        if (core.reaction_ns() >= 0) {
+            std::snprintf(reacted, sizeof reacted,
+                          ", reacted %.3f ms after the deadline",
+                          core.reaction_ns() / 1e6);
+        }
         if (core.stop_reason() == StopReason::WatchdogTimeout) {
-            std::printf("WATCHDOG TIMEOUT: SAFE_STOP%s\n", which);
+            std::printf("WATCHDOG TIMEOUT: SAFE_STOP%s%s\n", which, reacted);
         } else {
-            std::printf("%s: SAFE_STOP%s\n", to_string(core.stop_reason()),
-                        which);
+            std::printf("%s: SAFE_STOP%s%s\n", to_string(core.stop_reason()),
+                        which, reacted);
         }
     };
 
@@ -237,6 +278,7 @@ int main(int argc, char** argv) {
             break;
         }
 
+        finish_reset(now);
         if (rcvid == 0) {
             if (message.pulse.code == kWatchdogPulseCode) {
                 // The core re-checks the deadline itself, so a stale pulse
@@ -262,7 +304,7 @@ int main(int argc, char** argv) {
         // Gateway messages: force sensor, status, operator reset,
         // operator attention.
         if (message.type == kForceReport || message.type == kStatusQuery ||
-            message.type == kResetRequest ||
+            message.type == kResetRequest || message.type == kResetCancel ||
             message.type == kAttentionReport) {
             const auto want = static_cast<decltype(info.srcmsglen)>(
                 message.type == kForceReport       ? sizeof(ForceReport)
@@ -291,19 +333,41 @@ int main(int argc, char** argv) {
                 // stop the arm, but never restart it.
                 const Sender from = sender_of(info);
                 if (from.euid != operator_uid || from.pid == controller.pid) {
-                    std::printf("RESET REFUSED from pid %d (uid %d): only "
-                                "the operator console may reset\n",
-                                static_cast<int>(from.pid),
-                                static_cast<int>(from.euid));
+                    // Not trusted to restart the arms, but the request is
+                    // passed on: the operator console shows it.
+                    if (was_stopped && !reset.requested && !reset.at_ns) {
+                        reset.requested = true;
+                        std::printf("RESET REQUESTED by pid %d (uid %d): "
+                                    "waiting for the operator to confirm on "
+                                    "the console\n",
+                                    static_cast<int>(from.pid),
+                                    static_cast<int>(from.euid));
+                    }
                     std::fflush(stdout);
                     MsgError(rcvid, EPERM);
                     continue;
                 }
-                if (was_stopped) {
-                    // Operator reset: fresh cores where the arms are; the
-                    // watchdog re-arms with the next accepted move.
-                    core.reset();
-                    std::puts("OPERATOR RESET: motion re-enabled");
+                if (was_stopped && !reset.at_ns) {
+                    // Operator reset: after the countdown, fresh cores where
+                    // the arms are; the watchdog re-arms with the next
+                    // accepted move.
+                    const std::uint32_t ms =
+                        std::min(message.simple.arg, kMaxResetCountdownMs);
+                    reset.requested = false;
+                    if (ms == 0) {
+                        core.reset();
+                        std::puts("OPERATOR RESET: motion re-enabled");
+                    } else {
+                        reset.at_ns = now + ms * 1000000ULL;
+                        std::printf("OPERATOR RESET confirmed: arms restart in "
+                                    "%.1f s\n", ms / 1e3);
+                    }
+                }
+            } else if (message.type == kResetCancel) {
+                // Cancelling keeps the arms stopped, so anyone may do it.
+                if (reset.at_ns || reset.requested) {
+                    reset = PendingReset{};
+                    std::puts("RESTART CANCELLED: arms stay stopped");
                 }
             } else {
                 // Status query or attention report: also re-check every
@@ -323,7 +387,7 @@ int main(int argc, char** argv) {
                 report_new_stop(was_stopped);
             }
             rearm();
-            const MonitorStatus st = status_of(core, now);
+            const MonitorStatus st = status_of(core, reset, now);
             MsgReply(rcvid, EOK, &st, sizeof(st));
             std::fflush(stdout);
             continue;

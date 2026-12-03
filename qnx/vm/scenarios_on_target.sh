@@ -29,7 +29,7 @@ mkdir -p "$RESULTS"
     echo "uname=$(uname -a)"
     echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$RESULTS/meta.txt"
-echo "run,ok,monitor_watchdog,scenario,profile,expected,got,stop_step,steps,avg_late_ms,max_late_ms,late_over_2ms,max_rtt_ms" \
+echo "run,ok,monitor_watchdog,scenario,profile,expected,got,stop_step,steps,avg_late_ms,max_late_ms,late_over_2ms,max_rtt_ms,reaction_ms" \
     > "$RESULTS/summary.csv"
 
 total_fail=0
@@ -55,7 +55,10 @@ for s in $(./controller --list | awk '{print $1}'); do
             grep -q "AS EXPECTED" ctl.log && ok=1 || ok=0
         fi
         grep -q "WATCHDOG TIMEOUT" mon.log && monwd=1 || monwd=0
-        echo "$i,$ok,$monwd,$(grep -h '^RESULT,' ctl.log | cut -d, -f2-)" \
+        # How long after the missed deadline the monitor reacted (empty if
+        # the run did not end in a deadline stop).
+        react=$(sed -n 's/.*reacted \([0-9.]*\) ms after the deadline.*/\1/p' mon.log | head -1)
+        echo "$i,$ok,$monwd,$(grep -h '^RESULT,' ctl.log | cut -d, -f2-),$react" \
             >> "$RESULTS/summary.csv"
         if [ $ok = 1 ]; then
             pass=$((pass + 1))

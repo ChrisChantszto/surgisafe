@@ -150,6 +150,12 @@ public:
     // system stopped, or two arms would collide (see ArmSystem).
     void stop_by(StopReason reason) { latch(reason); }
 
+    // Reaction time: for a stop caused by a missed deadline (watchdog,
+    // attention), how long after that deadline the stop was latched, in
+    // nanoseconds. -1 if the stop was not a deadline miss (or no stop).
+    // "How fast does the safety layer react?" is the number to watch.
+    std::int64_t reaction_ns() const { return reaction_ns_; }
+
     // A reading from the instrument's contact-force sensor, in newtons.
     // Latches ContactForce if it exceeds the limit or is not a valid number
     // (a broken sensor must fail safe). Applies whether or not the
@@ -198,6 +204,8 @@ private:
     void latch(StopReason reason);
     bool deadline_missed(std::uint64_t now_ns) const;
     StopReason attention_check(std::uint64_t now_ns) const;
+    // Latches a deadline-miss reason and records the reaction time.
+    void latch_late(StopReason reason, std::uint64_t now_ns);
     StopReason check(std::uint32_t cycle, Point proposed,
                      std::uint64_t now_ns) const;
 
@@ -213,6 +221,7 @@ private:
     std::uint64_t attention_report_ns_ = 0;   // Last sensor report.
     std::uint64_t attentive_since_ns_ = 0;    // Last time seen attentive.
     StopReason reason_ = StopReason::None;
+    std::int64_t reaction_ns_ = -1;
 };
 
 } // namespace surgisafe

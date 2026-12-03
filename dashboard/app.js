@@ -26,7 +26,7 @@ const ARM_NAME = ['left', 'right'];
 // Bump with any change to the message protocol: a dashboard left open
 // from an older version reloads itself instead of driving the arms with
 // outdated code.
-const PROTOCOL = 3;
+const PROTOCOL = 5;
 
 // ---------------------------------------------------------------- network
 
@@ -57,8 +57,9 @@ function connect() {
         : 'Connected · Mac simulator';
       $('freeze-btn').textContent = `Network lag: freeze ${freezeMs()} ms`;
       // On QNX only the operator console can clear a stop.
-      $('reset').textContent = msg.source === 'qnx'
-        ? 'Operator reset (on the QNX console)' : 'Operator reset';
+      resetLabel = msg.source === 'qnx' ? 'Request restart' : 'Operator reset';
+      // The priority A/B test only means something on QNX.
+      $('stress55').hidden = msg.source !== 'qnx';
       // Attention required by the monitor's configuration: the page cannot
       // opt out, so start tracking and lock the switch.
       $('att-toggle').disabled = !!msg.attention_required;
@@ -86,9 +87,16 @@ function setConn(on) {
 
 // --------------------------------------------------------------- telemetry
 
+let resetLabel = 'Operator reset';
+
 function onState(s) {
   const wasStopped = state && state.stopped;
   state = s;
+  if (wasStopped && !s.stopped) {
+    // Restarted: start fresh paths and restart the autopilot's plan.
+    trails[0].length = trails[1].length = 0;
+    autoStart = performance.now();
+  }
   for (const [i, a] of armsOf(s).entries()) {
     const trail = trails[i];
     if (wasStopped && trail.length) continue;
@@ -99,15 +107,24 @@ function onState(s) {
     }
   }
 
-  if (s.stopped) {
+  const qnx = env && env.source === 'qnx';
+  if (s.stopped && s.reset_in_ms > 0) {
+    setStatus('hold', `RESTARTING IN ${Math.ceil(s.reset_in_ms / 1000)} s`,
+      'The operator confirmed a restart. Stand clear: the arms move again when the countdown ends. Press Cancel restart to keep them stopped.');
+  } else if (s.stopped && s.reset_req) {
+    setStatus('stop', 'SAFE STOP: restart requested',
+      `Reason: ${s.reason}. Waiting for the operator to check the patient and confirm on the QNX console (r + Enter).`);
+  } else if (s.stopped) {
     const extra = s.reason === 'watchdog timeout' && s.silence_ms
       ? ` (${s.silence_ms.toFixed(1)} ms of silence)` : '';
     const why = REASON_TEXT[s.reason] ? ` ${REASON_TEXT[s.reason]}.` : '';
     const armTxt = armsMode > 1 && s.cause_arm >= 0 ? ` (${ARM_NAME[s.cause_arm]} arm)` : '';
-    const who = env && env.source === 'qnx'
-      ? 'until the operator types r + Enter in the QNX operator console'
+    const who = qnx
+      ? 'until the operator confirms a restart on the QNX console (r + Enter)'
       : 'until operator reset';
-    setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${armTxt}${extra}.${why} ${armsMode > 1 ? 'Both probes lifted' : 'Probe lifted'}; motion latched off ${who}.`);
+    const react = s.reaction_us >= 0 && env
+      ? ` ${qnx ? 'QNX' : 'The monitor'} reacted ${fmtMs(s.reaction_us)} after the ${env.timeout_ms.toFixed(0)} ms deadline.` : '';
+    setStatus('stop', 'SAFE STOP', `Reason: ${s.reason}${armTxt}${extra}.${why}${react} ${armsMode > 1 ? 'Both probes lifted' : 'Probe lifted'}; motion latched off ${who}.`);
   } else if (s.att_on && !s.att_ok) {
     const limit = (env && env.attention_limit_ms) || 3000;
     setStatus('hold', 'HOLD: operator looking away',
@@ -119,7 +136,12 @@ function onState(s) {
   } else {
     setStatus('ok', 'MOTION OK', 'Following the operator / AI within every limit.');
   }
-  $('reset').disabled = !s.stopped;
+  // Reset button: request or start a restart; during the countdown, cancel.
+  const counting = s.stopped && s.reset_in_ms > 0;
+  $('reset').disabled = !s.stopped || (!!s.reset_req && !counting);
+  $('reset').textContent = counting ? 'Cancel restart'
+    : s.reset_req ? 'Waiting for the operator…' : resetLabel;
+  $('reset').classList.toggle('cancel', counting);
   // Faults only make sense while motion is enabled.
   document.querySelectorAll('[data-fault]').forEach((b) => {
     b.disabled = s.stopped || s.controller !== 'running';
@@ -330,6 +352,30 @@ function draw() {
   });
 
   drawAttentionBanner();
+  drawRestartCountdown();
+  drawStarvedBanner();
+}
+
+// A large countdown over the workspace while a confirmed restart runs.
+function drawRestartCountdown() {
+  if (!state || !state.stopped || !(state.reset_in_ms > 0)) return;
+  const n = Math.ceil(state.reset_in_ms / 1000);
+  const frac = (state.reset_in_ms % 1000) / 1000;
+  ctx.fillStyle = 'rgba(15, 20, 24, 0.72)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 110, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+  ctx.strokeStyle = '#f0a33a';
+  ctx.lineWidth = 10;
+  ctx.stroke();
+  ctx.fillStyle = '#f0a33a';
+  ctx.textAlign = 'center';
+  ctx.font = '700 120px -apple-system, sans-serif';
+  ctx.fillText(String(n), cx, cy + 42);
+  ctx.font = '600 22px -apple-system, sans-serif';
+  ctx.fillStyle = '#e6edf1';
+  ctx.fillText('Restarting: stand clear of the arms', cx, cy + 170);
 }
 
 // The arms in a state message (older single-arm servers send no list).
@@ -903,9 +949,11 @@ $('att-toggle').addEventListener('change', (e) => {
 $('att-download').addEventListener('click', downloadAttentionLog);
 
 $('reset').addEventListener('click', () => {
+  if (state && state.stopped && state.reset_in_ms > 0) {
+    send({ cmd: 'reset_cancel' });
+    return;
+  }
   send({ cmd: 'reset' });
-  trails[0].length = trails[1].length = 0;
-  autoStart = performance.now();  // Restart the autopilot's plan.
 });
 
 // ------------------------------------------------------ real-time proof
@@ -926,7 +974,71 @@ function fmtUs(us) {
   return us >= 1000 ? `${(us / 1000).toFixed(2)} ms` : `${Math.round(us)} µs`;
 }
 
+// --- Reaction time and heartbeat budget ---------------------------------
+let lastReactionUs = null, worstReactionUs = null, reactionCounted = false;
+let worstGapMs = 0, recentGaps = [];
+let lastStateAt = 0, burstAt = 0;
+
+function fmtMs(us) {
+  return us < 1000 ? `${(us / 1000).toFixed(2)} ms` : `${(us / 1000).toFixed(1)} ms`;
+}
+
+function timingOnState(s) {
+  lastStateAt = performance.now();
+  // Reaction time: once per stop caused by a missed deadline.
+  if (s.stopped && s.reaction_us >= 0 && !reactionCounted) {
+    reactionCounted = true;
+    lastReactionUs = s.reaction_us;
+    worstReactionUs = worstReactionUs === null ? s.reaction_us : Math.max(worstReactionUs, s.reaction_us);
+    log('info', `QNX reacted ${fmtMs(s.reaction_us)} after the ${env ? env.timeout_ms.toFixed(0) : '?'} ms deadline`);
+  }
+  if (!s.stopped) reactionCounted = false;
+  $('rt-reaction').textContent = lastReactionUs === null ? '–' : fmtMs(lastReactionUs);
+  $('rt-reaction-worst').textContent = worstReactionUs === null ? '–' : fmtMs(worstReactionUs);
+
+  // Heartbeat budget: longest gap between approved moves vs the deadline.
+  const now = performance.now();
+  if (s.gap_ms > 0 && !s.stopped && s.controller === 'running') {
+    recentGaps.push({ t: now, g: s.gap_ms });
+    worstGapMs = Math.max(worstGapMs, s.gap_ms);
+  }
+  while (recentGaps.length && recentGaps[0].t < now - 5000) recentGaps.shift();
+  if (env && env.timeout_ms) {
+    const deadline = env.timeout_ms;
+    const recent = recentGaps.reduce((m, x) => Math.max(m, x.g), 0);
+    const used = Math.min(100, (100 * worstGapMs) / deadline);
+    $('budget-text').textContent = worstGapMs
+      ? `worst ${worstGapMs.toFixed(1)} ms of ${deadline.toFixed(0)} ms (${used.toFixed(0)}% used)` : '–';
+    $('budget-fill').style.width = `${used}%`;
+    $('budget-fill').style.background = used > 80 ? '#e5534b' : used > 50 ? '#f0a33a' : '#2fb38a';
+    $('budget-period').style.left = `${Math.min(100, (100 * (env.period_ms || 10)) / deadline)}%`;
+    $('budget-note').textContent = `Longest gap between approved moves (last 5 s: ${recent ? recent.toFixed(1) + ' ms' : '–'}). Line = 10 ms period. A gap past ${deadline.toFixed(0)} ms is a watchdog stop.`;
+  }
+}
+
+// While the priority-55 load runs, QNX gives the CPU to nothing below 55:
+// this page gets no data. Say so, instead of looking frozen.
+function drawStarvedBanner() {
+  if (!lastStateAt || performance.now() - lastStateAt < 400) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const ab = performance.now() - burstAt < 6000;
+  ctx.fillStyle = 'rgba(15, 20, 24, 0.82)';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#e5534b';
+  ctx.font = '700 26px -apple-system, sans-serif';
+  ctx.fillText(ab ? 'CONTROLLER STARVED' : 'NO DATA FROM THE SERVER', canvas.width / 2, canvas.height / 2 - 40);
+  ctx.fillStyle = '#e6edf1';
+  ctx.font = '16px -apple-system, sans-serif';
+  const lines = ab
+    ? ['Load at priority 55 owns the CPU: the gateway (50),', 'the network and this page get nothing.',
+       'The safety monitor (60) still runs: it will stop the arms', 'when the controller misses its deadline.']
+    : [`Nothing for ${((performance.now() - lastStateAt) / 1000).toFixed(1)} s.`];
+  lines.forEach((l, i) => ctx.fillText(l, canvas.width / 2, canvas.height / 2 + i * 24));
+}
+
 function rtOnState(s) {
+  timingOnState(s);
   if (s.decide_us === undefined) return;
   const now = performance.now();
   const key = Math.floor(now / RT_BUCKET_MS) * RT_BUCKET_MS;
@@ -948,11 +1060,12 @@ function rtOnState(s) {
   rtStress = s.stress;
   const btn = $('stress');
   btn.classList.toggle('on', s.stress);
-  btn.textContent = s.stress
-    ? `Stop the stress (${Math.ceil(s.stress_left)} s left)`
-    : 'Stress the CPU (60 s)';
+  btn.textContent = s.stress && s.stress_prio !== 55
+    ? `Stop the load (${Math.ceil(s.stress_left)} s left)`
+    : 'Load at priority 5 (60 s)';
+  $('stress55').disabled = s.stress || s.stopped;
   $('rt-load').textContent = s.stress
-    ? `${s.stress_threads} threads${s.stress_low_prio ? ' · prio 5' : ''}` : 'off';
+    ? `${s.stress_threads} threads${s.stress_low_prio ? ` · prio ${s.stress_prio}` : ''}` : 'off';
   $('rt-load').title = s.stress
     ? `${s.stress_mops.toFixed(0)} million loop iterations per second` : '';
 }
@@ -1072,6 +1185,10 @@ rtCanvas.addEventListener('mousemove', (e) => {
 rtCanvas.addEventListener('mouseleave', () => { rtHoverX = null; drawRt(); });
 
 $('stress').addEventListener('click', () => send({ cmd: 'stress', on: !rtStress }));
+$('stress55').addEventListener('click', () => {
+  burstAt = performance.now();
+  send({ cmd: 'stress', on: true, prio: 55 });
+});
 
 $('story-close').addEventListener('click', () => { $('story').hidden = true; });
 

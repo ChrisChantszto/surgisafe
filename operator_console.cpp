@@ -8,7 +8,10 @@
 // gateway runs as an unprivileged user, so neither the network, the
 // browser nor a compromised gateway can restart the arm after a stop.
 //
-// Keys (then Enter): r = reset after a safe stop, q = quit.
+// Keys (then Enter): r = restart after a safe stop (after a 3 s countdown,
+// so people near the robot can stand clear), c = cancel the countdown,
+// q = quit. A reset requested from the dashboard shows up here and still
+// needs r to confirm.
 
 #include "protocol.hpp"
 #include "safety_core.hpp"
@@ -26,18 +29,34 @@ using namespace surgisafe;
 
 namespace {
 
-bool query(int coid, std::uint16_t type, MonitorStatus& st) {
-    const SimpleRequest req{type, 0, 0};
+constexpr std::uint32_t kCountdownMs = 3000;
+
+bool query(int coid, std::uint16_t type, MonitorStatus& st,
+           std::uint32_t arg = 0) {
+    const SimpleRequest req{type, 0, arg};
     return MsgSend(coid, &req, sizeof req, &st, sizeof st) != -1;
 }
 
 std::string describe(const MonitorStatus& st) {
     char buf[200];
-    if (st.stopped) {
+    const char* which = st.arms > 1 && st.cause_arm == 0   ? ", left arm"
+                        : st.arms > 1 && st.cause_arm == 1 ? ", right arm"
+                                                           : "";
+    if (st.stopped && st.reset_in_ms > 0) {
         std::snprintf(buf, sizeof buf,
-                      "SAFE STOP (%s). Check the patient, then type r + Enter "
-                      "to reset.",
-                      to_string(static_cast<StopReason>(st.reason)));
+                      ">>> RESTARTING IN %u s: stand clear of the arms "
+                      "(c + Enter to cancel)",
+                      (st.reset_in_ms + 999) / 1000);
+    } else if (st.stopped && (st.flags & kFlagResetRequested)) {
+        std::snprintf(buf, sizeof buf,
+                      "SAFE STOP (%s%s). The dashboard asks for a restart: "
+                      "check the patient, then type r + Enter to confirm.",
+                      to_string(static_cast<StopReason>(st.reason)), which);
+    } else if (st.stopped) {
+        std::snprintf(buf, sizeof buf,
+                      "SAFE STOP (%s%s). Check the patient, then type r + "
+                      "Enter to restart.",
+                      to_string(static_cast<StopReason>(st.reason)), which);
     } else {
         const bool att = st.attention & kAttentionEnabled;
         const bool ok = st.attention & kAttentionAttentive;
@@ -61,9 +80,10 @@ int main() {
         std::perror("name_open (start safety_monitor first)");
         return 1;
     }
-    std::printf("Operator console (uid %d). Keys: r + Enter = reset after a "
-                "safe stop, q + Enter = quit.\n",
-                static_cast<int>(geteuid()));
+    std::printf("Operator console (uid %d). Keys: r + Enter = restart after "
+                "a safe stop (%u s countdown), c + Enter = cancel, q + Enter "
+                "= quit.\n",
+                static_cast<int>(geteuid()), kCountdownMs / 1000);
     std::fflush(stdout);
 
     std::string last;
@@ -90,13 +110,19 @@ int main() {
         char line[64];
         if (!std::fgets(line, sizeof line, stdin)) break;  // stdin closed.
         if (line[0] == 'q') break;
-        if (line[0] != 'r') continue;
-        if (!st.stopped) {
-            std::puts("[console] Nothing to reset: the arm is not stopped.");
-        } else if (!query(coid, kResetRequest, st)) {
+        if (line[0] == 'c') {
+            query(coid, kResetCancel, st);
+            std::puts("[console] Restart cancelled: the arms stay stopped.");
+        } else if (line[0] != 'r') {
+            continue;
+        } else if (!st.stopped) {
+            std::puts("[console] Nothing to restart: the arms are not stopped.");
+        } else if (st.reset_in_ms > 0) {
+            std::puts("[console] A restart countdown is already running.");
+        } else if (!query(coid, kResetRequest, st, kCountdownMs)) {
             std::printf("[console] Reset refused: %s\n", std::strerror(errno));
         } else {
-            std::puts("[console] Reset sent by the operator.");
+            std::puts("[console] Restart confirmed by the operator.");
         }
         std::fflush(stdout);
     }

@@ -163,6 +163,9 @@ int main(int argc, char** argv) {
     std::uint32_t last_cycle = 0;  // Last cycle sent; used in stop reports.
     CpuStress stress;
     constexpr std::uint64_t kStressDurationNs = 60'000'000'000ULL;
+    std::uint64_t reset_at = 0;  // End of a restart countdown, 0 = none.
+    std::uint64_t prev_accept_ns[Sim::kArms] = {0, 0};  // For heartbeat gaps.
+    constexpr std::uint64_t kResetCountdownNs = 3'000'000'000ULL;
     auto notify = [&](const char* level, const std::string& text) {
         std::printf("[%s] %s\n", level, text.c_str());
         std::fflush(stdout);
@@ -182,8 +185,9 @@ int main(int argc, char** argv) {
             sim.last_silence_ms = (at_ns - sim.last_accept_ns) / 1e6;
             std::snprintf(text, sizeof text,
                           "SAFE_STOP: watchdog timeout%s, %.2f ms after the "
-                          "last heartbeat",
-                          which, sim.last_silence_ms);
+                          "last heartbeat; reacted %.2f ms after the deadline",
+                          which, sim.last_silence_ms,
+                          sys.reaction_ns() / 1e6);
         } else if (sys.stop_reason() == StopReason::ArmCollision) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP: the %s arm would come closer than %.1f "
@@ -231,9 +235,16 @@ int main(int argc, char** argv) {
                 sim.ctls[arm_of(msg)].set_target(Point{x, y}, now);
             }
         } else if (cmd == "reset") {
-            if (sys.stopped()) {
-                sim.reset();
-                notify("info", "Operator reset: motion re-enabled");
+            // A restart countdown, so people near the robot can stand
+            // clear (the QNX build also needs the operator console).
+            if (sys.stopped() && !reset_at) {
+                reset_at = now + kResetCountdownNs;
+                notify("info", "Restart confirmed: the arms move again in 3 s");
+            }
+        } else if (cmd == "reset_cancel") {
+            if (reset_at) {
+                reset_at = 0;
+                notify("info", "Restart cancelled: the arms stay stopped");
             }
         } else if (cmd == "freeze") {
             double ms = 20;
@@ -312,6 +323,13 @@ int main(int argc, char** argv) {
             sys.on_tick(now);
             if (sys.stopped()) report_stop(now, last_cycle);
         }
+        if (reset_at && now >= reset_at) {
+            reset_at = 0;
+            if (sys.stopped()) {
+                sim.reset();
+                notify("info", "Operator reset: motion re-enabled");
+            }
+        }
 
         if (now < next_release) continue;
         const double late_us = (now - next_release) / 1e3;
@@ -320,8 +338,9 @@ int main(int argc, char** argv) {
             next_release = now + kPeriodNs;  // Resync after a long pause.
         }
 
-        if (stress.expire(now)) notify("info", "CPU stress OFF (60 s limit)");
+        if (stress.expire(now)) notify("info", "CPU load off (time limit reached)");
         double decide_us = 0.0;
+        double gap_ms = 0.0;
         // One proposal per arm. A stopped monitor gets no more requests:
         // the controller in the QNX build exits on SAFE_STOP; here it
         // simply waits for a reset.
@@ -336,6 +355,10 @@ int main(int argc, char** argv) {
             if (d.permitted) {
                 ++sim.accepted;
                 sim.last_accept_ns = now;
+                if (prev_accept_ns[i]) {
+                    gap_ms = std::max(gap_ms, (now - prev_accept_ns[i]) / 1e6);
+                }
+                prev_accept_ns[i] = now;
             } else {
                 report_stop(now, cycle);
             }
@@ -378,6 +401,15 @@ int main(int argc, char** argv) {
         t.attention_enabled = sys.attention_enabled();
         t.attentive = sys.operator_attentive();
         t.inattentive_ms = sys.inattentive_ns(now) / 1e6;
+        if (sys.stopped()) prev_accept_ns[0] = prev_accept_ns[1] = 0;
+        t.reaction_us = sys.reaction_ns() < 0
+                            ? -1
+                            : static_cast<int>(sys.reaction_ns() / 1000);
+        t.gap_ms = gap_ms;
+        t.stress_priority = stress.priority();
+        t.reset_in_ms = reset_at > now
+                            ? static_cast<std::uint32_t>((reset_at - now) / 1000000ULL) + 1
+                            : 0;
         server.send_text(state_json(t));
     }
     std::printf("Simulator stopped\n");

@@ -12,7 +12,9 @@
 // thread uses Mach real-time scheduling, the closest Mac equivalent.
 //
 // The load switches itself off after a time limit, so a forgotten stress test
-// cannot leave the QNX VM busy.
+// cannot leave the QNX VM busy. Each thread checks the time itself: with
+// the load ABOVE the gateway's priority (the A/B demo, priority 55), the
+// gateway cannot run to switch it off.
 
 #include <atomic>
 #include <cstdint>
@@ -25,14 +27,19 @@ namespace surgisafe {
 class CpuStress {
 public:
     static constexpr int kLowPriority = 5;
+    // Between the gateway (50) and the safety monitor (60): starves the
+    // controller, never the monitor.
+    static constexpr int kAboveControllerPriority = 55;
 
     CpuStress() = default;
     ~CpuStress() { stop(); }
     CpuStress(const CpuStress&) = delete;
     CpuStress& operator=(const CpuStress&) = delete;
 
-    // Starts the load (no-op if running). Returns the number of threads.
-    int start(std::uint64_t now_ns, std::uint64_t duration_ns);
+    // Starts the load (no-op if running) at `priority` (QNX only).
+    // Returns the number of threads.
+    int start(std::uint64_t now_ns, std::uint64_t duration_ns,
+              int priority = kLowPriority);
     void stop();
     // Call regularly: stops the load once its time limit has passed.
     // Returns true if it stopped the load in this call.
@@ -40,8 +47,9 @@ public:
 
     bool running() const { return !threads_.empty(); }
     int threads() const { return static_cast<int>(threads_.size()); }
-    // True if the threads really got the low priority (QNX).
-    bool low_priority() const { return low_priority_; }
+    // True if the threads really got the requested priority (QNX).
+    bool low_priority() const { return priority_applied_; }
+    int priority() const { return priority_; }
     // Seconds left before the automatic stop.
     double seconds_left(std::uint64_t now_ns) const;
     // Work done by the load, in millions of loop iterations per second,
@@ -56,7 +64,8 @@ private:
     std::uint64_t rate_t_ns_ = 0;
     std::uint64_t rate_work_ = 0;
     double rate_ = 0.0;
-    bool low_priority_ = false;
+    bool priority_applied_ = false;
+    int priority_ = kLowPriority;
 };
 
 } // namespace surgisafe

@@ -60,6 +60,9 @@ public:
     StopReason stop_reason() const { return cores_[0].stop_reason(); }
     // Which arm caused the stop (-1 if not stopped or not arm-specific).
     int cause_arm() const { return cause_arm_; }
+    // How long after a missed deadline the stop was latched (ns), or -1 if
+    // the stop was not a deadline miss. See SafetyCore::reaction_ns().
+    std::int64_t reaction_ns() const;
 
     bool timer_should_run() const;
     std::uint64_t next_deadline_ns() const;

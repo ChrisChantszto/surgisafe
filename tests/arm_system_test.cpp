@@ -112,6 +112,18 @@ TEST(sr12_each_arm_has_its_own_watchdog) {
     CHECK(sys.cause_arm() == 1);
 }
 
+TEST(sr12_reaction_time_comes_from_the_late_arm) {
+    ArmSystem sys = two_arms();
+    FakeClock clock;
+    sys.on_request(0, 0, kStarts[0], clock.advance_ms(5));
+    sys.on_request(1, 0, kStarts[1], clock.advance_ms(5));
+    CHECK(sys.reaction_ns() == -1);
+    const std::uint64_t left = sys.arm(0).deadline_ns();
+    sys.on_tick(left + 400'000);
+    CHECK(sys.cause_arm() == 0);
+    CHECK(sys.reaction_ns() == 400'000);
+}
+
 TEST(sr12_next_deadline_is_earliest_arm) {
     ArmSystem sys = two_arms();
     FakeClock clock;

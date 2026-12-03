@@ -17,6 +17,7 @@ constexpr std::uint16_t kForceReport = _IO_MAX + 11;   // ForceReport
 constexpr std::uint16_t kStatusQuery = _IO_MAX + 12;   // SimpleRequest
 constexpr std::uint16_t kResetRequest = _IO_MAX + 13;  // SimpleRequest
 constexpr std::uint16_t kAttentionReport = _IO_MAX + 14;  // AttentionReport
+constexpr std::uint16_t kResetCancel = _IO_MAX + 15;      // SimpleRequest
 
 struct MoveRequest {
     std::uint16_t type;
@@ -41,12 +42,19 @@ struct ForceReport {
     double newtons;
 };
 
-// Status query or operator reset: just a type.
+// Status query, operator reset or reset cancel. For kResetRequest, `arg`
+// is a countdown in milliseconds (0 = reset at once, at most
+// kMaxResetCountdownMs): the arms stay stopped while it runs, so people
+// near the robot can stand clear, and anyone may cancel it.
 struct SimpleRequest {
     std::uint16_t type;
     std::uint16_t reserved;
-    std::uint32_t pad;
+    std::uint32_t arg;
 };
+constexpr std::uint32_t kMaxResetCountdownMs = 10000;
+
+// Bits in MonitorStatus::flags.
+constexpr std::uint32_t kFlagResetRequested = 1;  // Dashboard asked for a reset.
 
 // Operator-attention sensor reading (rule SR-11).
 struct AttentionReport {
@@ -78,13 +86,19 @@ struct MonitorStatus {
     double x1;                     // Right arm position.
     double y1;
     double last_force1;            // Right arm force.
+    std::uint32_t reset_in_ms;     // Restart countdown, 0 if none.
+    std::uint32_t flags;           // kFlag* bits.
+    // For a stop caused by a missed deadline: how long after the deadline
+    // the monitor latched it, in microseconds; -1 otherwise.
+    std::int32_t reaction_us;
+    std::uint32_t reserved2;
 };
 
 static_assert(std::is_trivially_copyable_v<MoveRequest>);
 static_assert(sizeof(ForceReport) == 16, "wire layout changed");
 static_assert(sizeof(SimpleRequest) == 8, "wire layout changed");
 static_assert(sizeof(AttentionReport) == 8, "wire layout changed");
-static_assert(sizeof(MonitorStatus) == 80, "wire layout changed");
+static_assert(sizeof(MonitorStatus) == 96, "wire layout changed");
 static_assert(std::is_trivially_copyable_v<MoveReply>);
 static_assert(sizeof(MoveRequest) == 24, "wire layout changed");
 static_assert(sizeof(MoveReply) == 24, "wire layout changed");

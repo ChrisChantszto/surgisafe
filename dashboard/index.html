@@ -99,9 +99,21 @@
     </div>
 
     <div class="card rt">
-      <h2>Real-time proof: stress the CPU</h2>
-      <p class="hint rt-hint">Starts busy background work on every CPU at <strong>low priority</strong>. QNX always runs the higher-priority safety path first, so the safety checks keep meeting their deadline. (Under QEMU emulation, expect timing noise.)</p>
-      <button id="stress" class="stress-btn">Stress the CPU (60 s)</button>
+      <h2>Real-time proof</h2>
+      <div class="rt-headline">
+        <div><span id="rt-reaction">&ndash;</span><label>QNX reaction after a missed deadline (last stop)</label></div>
+        <div><span id="rt-reaction-worst">&ndash;</span><label>Worst reaction this session</label></div>
+      </div>
+      <div class="budget">
+        <div class="budget-head"><span>Heartbeat budget</span><span id="budget-text">&ndash;</span></div>
+        <div class="budget-bar" title="Longest gap between approved moves, against the watchdog deadline"><div id="budget-fill"></div><div id="budget-period"></div></div>
+        <div class="budget-note" id="budget-note">Gap between approved moves (period 10 ms) against the deadline</div>
+      </div>
+      <p class="hint rt-hint"><strong>Priority A/B test.</strong> The safety monitor runs at priority 60, the controller (gateway) at 50. Busy load at <strong>5</strong> sits below both: nothing should change. Load at <strong>55</strong> sits between them: the controller starves and stops sending, but the monitor still runs and must stop the arms on time. (Under QEMU emulation, expect timing noise.)</p>
+      <div class="ab-buttons">
+        <button id="stress" class="stress-btn">Load at priority 5 (60 s)</button>
+        <button id="stress55" class="stress-btn danger" hidden>Load at priority 55 (2 s)</button>
+      </div>
       <div class="rt-stats">
         <div><span id="rt-load">off</span><label>Background load</label></div>
         <div><span id="rt-decide">&ndash;</span><label>Safety decision, worst in 1 s</label></div>

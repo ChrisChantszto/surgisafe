@@ -178,6 +178,12 @@ summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
   </div>
 
   <div class="card">
+    <h2>How fast does QNX react when a deadline is missed?</h2>
+    <p class="note">For every run that ended in a watchdog stop: how long after the deadline the safety monitor latched the stop. On QNX this is a timer pulse delivered to the monitor's channel at priority 60. Under QEMU emulation these times include emulator delays.</p>
+    <svg id="react" width="100%" viewBox="0 0 1060 150" role="img" aria-label="Reaction time of each watchdog stop"></svg>
+  </div>
+
+  <div class="card">
     <h2>How late do 10 ms wake-ups run on this QNX target?</h2>
     <p class="note">Every controller wake-up across all runs, measured against its scheduled release. The test margin is how much lateness the timing scenarios tolerate before an outcome could flip.</p>
     <svg id="hist" width="100%" viewBox="0 0 1060 260" role="img" aria-label="Histogram of wake-up lateness"></svg>
@@ -217,9 +223,12 @@ const passed = rows.filter(r => r.ok === '1').length;
 const lateAll = Object.values(DATA.traces).flatMap(t => t.late);
 const worstLate = Math.max(...lateAll);
 const worstRtt = Math.max(...rows.map(r => +r.max_rtt_ms));
+const reactions = rows.filter(r => r.reaction_ms !== undefined && r.reaction_ms !== '').map(r => +r.reaction_ms).sort((a, b) => a - b);
+const median = (a) => a.length ? (a.length % 2 ? a[(a.length - 1) / 2] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2) : NaN;
 const tiles = [
   ['Runs passed', `${passed} / ${rows.length}`, passed === rows.length ? 'every run behaved as specified' : 'see the red squares below'],
-  ['Scenarios', scenarios.length, 'normal, timing and fault cases'],
+  ['QNX reaction to a missed deadline', reactions.length ? `${fmt(median(reactions), 2)} ms` : '–',
+   reactions.length ? `median of ${reactions.length} watchdog stops · worst ${fmt(reactions[reactions.length - 1], 2)} ms` : 'no deadline stops in these runs'],
   ['Worst wake-up lateness', `${fmt(worstLate)} ms`, `test margin ${P.margin} ms`],
   ['Slowest MsgSend round trip', `${fmt(worstRtt, 2)} ms`, 'controller to monitor and back'],
 ];
@@ -429,9 +438,39 @@ function histogram() {
     rows.map(r => `<tr><td>${r.scenario}</td><td>${r.run}</td><td>${r.ok === '1' ? 'yes' : 'NO'}</td><td>${r.expected}</td><td>${stopText(r)}</td><td>${r.steps}</td><td>${fmt(r.avg_late_ms, 2)}</td><td>${fmt(r.max_late_ms, 2)}</td><td>${r.late_over_2ms}</td><td>${fmt(r.max_rtt_ms, 2)}</td></tr>`).join('');
 }
 
+// ---- reaction times: one dot per watchdog stop ---------------------------------
+function reactionChart() {
+  const svg = document.getElementById('react'); svg.innerHTML = '';
+  const W = 1060, H = 150, L = 56, R = 16, T = 20, B = 36;
+  const withR = rows.filter(r => r.reaction_ms !== undefined && r.reaction_ms !== '');
+  if (!withR.length) {
+    svg.append(el('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle' }, 'No watchdog stops with a reaction time in these runs (re-run make qnx-scenarios).'));
+    return;
+  }
+  const xmax = Math.max(1, Math.ceil(Math.max(...withR.map(r => +r.reaction_ms)) * 1.2));
+  const xs = v => L + (W - L - R) * v / xmax;
+  for (let v = 0; v <= xmax; v += xmax > 10 ? 2 : xmax > 4 ? 1 : 0.5) {
+    svg.append(el('line', { x1: xs(v), x2: xs(v), y1: T, y2: H - B, stroke: css('--grid') }));
+    svg.append(el('text', { x: xs(v), y: H - B + 16, 'text-anchor': 'middle' }, v));
+  }
+  svg.append(el('text', { x: (L + W - R) / 2, y: H - 4, 'text-anchor': 'middle' }, 'reaction after the deadline (ms)'));
+  const names = [...new Set(withR.map(r => r.scenario))];
+  withR.forEach((r, i) => {
+    const y = T + (H - T - B) * (0.2 + 0.6 * (names.indexOf(r.scenario) + 0.5) / names.length);
+    const c = el('circle', { cx: xs(+r.reaction_ms), cy: y + ((i % 3) - 1) * 4, r: 6, fill: css('--series-1'), stroke: css('--surface-1'), 'stroke-width': 2 });
+    c.addEventListener('mousemove', (e) => showTip(e, `<b>${r.scenario}, run ${r.run}</b><br>reacted ${fmt(+r.reaction_ms, 3)} ms after the deadline`));
+    c.addEventListener('mouseleave', hideTip);
+    svg.append(c);
+  });
+  const med = median(reactions);
+  svg.append(el('line', { x1: xs(med), x2: xs(med), y1: T - 6, y2: H - B, stroke: css('--axis'), 'stroke-dasharray': '3 3' }));
+  svg.append(el('text', { x: xs(med) + 6, y: T + 4, class: 'title-ink' }, `median ${fmt(med, 2)} ms`));
+}
+
 render();
 histogram();
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { render(); histogram(); });
+reactionChart();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { render(); histogram(); reactionChart(); });
 </script>
 </body>
 </html>

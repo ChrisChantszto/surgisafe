@@ -615,6 +615,48 @@ TEST(sr11_optional_monitoring_can_still_be_switched_off) {
     CHECK(send(core, clock, 0, {1.01, 1.0}).permitted);
 }
 
+// --- Reaction time (how long after a missed deadline the stop latched) ----
+
+TEST(reaction_time_of_a_watchdog_stop_by_timer) {
+    SafetyCore core;
+    FakeClock clock;
+    CHECK(core.reaction_ns() == -1);
+    CHECK(send(core, clock, 0, {0.01, 0.0}).permitted);
+    core.on_tick(core.deadline_ns() + 300'000);  // Timer serviced 0.3 ms late.
+    CHECK(core.stop_reason() == StopReason::WatchdogTimeout);
+    CHECK(core.reaction_ns() == 300'000);
+}
+
+TEST(reaction_time_of_a_late_request) {
+    SafetyCore core;
+    FakeClock clock;
+    CHECK(send(core, clock, 0, {0.01, 0.0}).permitted);
+    const std::uint64_t deadline = core.deadline_ns();
+    CHECK(!core.on_request(1, {0.02, 0.0}, deadline + 2'000'000).permitted);
+    CHECK(core.reaction_ns() == 2'000'000);
+}
+
+TEST(reaction_time_of_attention_stops) {
+    SafetyCore core;
+    FakeClock clock;
+    core.on_attention(true, true, clock.now);
+    const std::uint64_t timeout = core.envelope().attention_report_timeout_ns;
+    core.on_tick(clock.now + timeout + 1'500'000);
+    CHECK(core.stop_reason() == StopReason::AttentionSensorSilent);
+    CHECK(core.reaction_ns() == 1'500'000);
+}
+
+TEST(reaction_time_only_for_deadline_misses) {
+    SafetyCore core;
+    FakeClock clock;
+    core.on_force(99.0);
+    CHECK(core.stopped());
+    CHECK(core.reaction_ns() == -1);
+    // A later tick past some deadline does not invent a reaction time.
+    core.on_tick(clock.advance_ms(1000));
+    CHECK(core.reaction_ns() == -1);
+}
+
 // --- Geometry helpers ------------------------------------------------------
 
 TEST(geometry_distance_to_segment) {

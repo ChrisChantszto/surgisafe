@@ -11,7 +11,7 @@ A sonographer in another city scans a patient through a robot arm. They steer th
 
 Educational simulation: not for clinical use or a physical robot.
 
-| Dashboard: QNX stopped the probe for pressing too hard | MuJoCo arm: probe lifted, red lamp |
+| Dashboard: QNX stopped the probe for pressing too hard | MuJoCo: two ultrasound robot arms over the patient |
 |---|---|
 | ![Dashboard showing a contact-force safe stop](docs/images/dashboard-safe-stop.png) | ![MuJoCo robot arm after a safe stop](docs/images/mujoco-arm.png) |
 
@@ -21,21 +21,25 @@ Everything below runs on **QNX OS 8.0 (aarch64le) under QEMU**, built with the *
 
 | What | QNX feature | Where in the code | How to see it |
 |---|---|---|---|
-| Safety monitor process, sole owner of the arm position | `name_attach`, `MsgReceive`, `MsgReply` | [`safety_monitor.cpp:154`](safety_monitor.cpp#L154), [`:201`](safety_monitor.cpp#L201) | `make qnx-live` prints `Safety monitor ready (profile qemu, deadline 50 ms)` |
-| Watchdog: stops the arm if no approved move arrives in time | `timer_create` + `SIGEV_PULSE_INIT` pulse, armed with `TIMER_ABSTIME` | [`safety_monitor.cpp:78`](safety_monitor.cpp#L78) (`WatchdogTimer`) | Click **Crash the controller**: QNX prints `WATCHDOG TIMEOUT: SAFE_STOP` |
-| Gateway: the untrusted controller, asks permission for every 10 ms step | `name_open`, `MsgSend` | [`qnx_gateway.cpp:71`](qnx_gateway.cpp#L71) (`MonitorLink`) | Dashboard header: *"decisions by QNX 8.0 safety monitor"*; every stop in the log starts with `SAFE_STOP by QNX safety_monitor` |
+| Safety monitor process, sole owner of the arm position | `name_attach`, `MsgReceive`, `MsgReply` | [`safety_monitor.cpp:187`](safety_monitor.cpp#L187), [`:262`](safety_monitor.cpp#L262) | `make qnx-live` prints `Safety monitor ready (profile qemu, deadline 50 ms)` |
+| Watchdog: stops the arm if no approved move arrives in time | `timer_create` + `SIGEV_PULSE_INIT` pulse, armed with `TIMER_ABSTIME` | [`safety_monitor.cpp:103`](safety_monitor.cpp#L103) (`WatchdogTimer`) | Click **Crash the controller**: QNX prints `WATCHDOG TIMEOUT: SAFE_STOP` |
+| Gateway: the untrusted controller, asks permission for every 10 ms step | `name_open`, `MsgSend` | [`qnx_gateway.cpp:77`](qnx_gateway.cpp#L77) (`MonitorLink`) | Dashboard header: *"decisions by QNX 8.0 safety monitor"*; every stop in the log starts with `SAFE_STOP by QNX safety_monitor` |
 | Operator attention: the arm may move only while the operator watches | `AttentionReport` message; the timer is aimed at the earliest of the heartbeat and attention deadlines | [`safety_monitor.cpp`](safety_monitor.cpp) (`rearm`), [`safety_core.cpp`](safety_core.cpp) (`on_attention`) | Turn on eye tracking, look away: **HOLD**, then after 3 s QNX prints `operator inattentive: SAFE_STOP` |
-| Only the operator can restart the arm after a stop | `ConnectClientInfo` (sender's uid and pid from the kernel); gateway runs as `qnxuser` via `on -u` | [`safety_monitor.cpp:252`](safety_monitor.cpp#L252), [`operator_console.cpp`](operator_console.cpp) | Click **Operator reset** in the browser: QNX prints `RESET REFUSED … (uid 1000)`; type `r` + Enter in the QNX operator console: `OPERATOR RESET` |
+| Only the operator can restart the arms after a stop, after a countdown | `ConnectClientInfo` (sender's uid and pid from the kernel); gateway runs as `qnxuser` via `on -u`; the restart is scheduled on the monitor's own QNX timer | [`safety_monitor.cpp:319`](safety_monitor.cpp#L319), [`operator_console.cpp`](operator_console.cpp) | Click **Request restart** in the browser: QNX prints `RESET REQUESTED … (uid 1000)`; type `r` + Enter in the operator console: `RESTARTING IN 3 s`, then `OPERATOR RESET` |
+| Reaction time: how fast QNX stops the arms once a deadline is missed | Timer pulse at priority 60; the core records deadline → stop time (`SafetyCore::reaction_ns`) | [`safety_core.cpp`](safety_core.cpp) (`latch_late`), [`safety_monitor.cpp`](safety_monitor.cpp) (`report_new_stop`) | QNX prints `WATCHDOG TIMEOUT: SAFE_STOP, reacted 1.4 ms after the deadline`; the dashboard shows it as its headline number; `make qnx-report` plots every stop |
+| Priority A/B: QNX starves the controller, never the safety layer | Load threads at priority 55 (`pthread_setschedparam`), between the gateway (50) and the monitor (60); they end by themselves | [`cpu_stress.cpp`](cpu_stress.cpp), [`qnx_gateway.cpp`](qnx_gateway.cpp) | **Load at priority 55 (2 s)**: the dashboard shows "CONTROLLER STARVED", then the monitor's stop with its reaction time |
 | Priorities: safety first | `on -p 60` / `on -p 50`, `pthread_setschedparam(SCHED_RR, 5)` | [`Makefile`](Makefile) (`qnx-live`), [`cpu_stress.cpp:11`](cpu_stress.cpp#L11) | **Stress the CPU (60 s)**: 100% load at priority 5, no safety stop, timing chart |
 | Fault-injection controller for 14 scenarios | `name_open`, `MsgSend` | [`controller.cpp`](controller.cpp) | `make qnx-scenarios`: one `RESULT,…` line per run |
-| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `86 tests, 0 failed` on QNX |
+| Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `91 tests, 0 failed` on QNX |
 
 Results measured on QNX (details in [qnx/README.md](qnx/README.md)):
 
 | Test on QNX 8.0 (QEMU) | Result |
 |---|---|
-| Unit and property tests | 86 / 86 pass |
-| 14 fault scenarios × 8 repeats | 112 / 112 pass |
+| **QNX reaction to a missed deadline** | **median 2.94 ms, worst 6.71 ms** after the deadline, over 18 watchdog stops (QEMU emulation) |
+| **Priority A/B: load at 5 vs 55** | Priority 5 for 60 s: 0 stops. Priority 55 for 2 s: the controller starves (2 s with no data), the monitor at 60 still stops the arms, 1.4–3.1 ms after the deadline |
+| Unit and property tests | 91 / 91 pass |
+| 14 fault scenarios × 8 repeats | 112 / 112 pass (latest run: 42 / 42) |
 | Live demo: force, wound, crash, rogue commands | every one stopped by the QNX monitor (contact force at 16.4 N peak; crash seen ~60 ms after the last approved move) |
 | Operator attention: look away 1 s / 4 s / tracker silent | hold and resume / `operator inattentive` stop / `attention sensor silent` stop, all decided by the QNX monitor |
 | 60 s at 100% CPU load (priority 5) | 6,001 cycles, **0 safety stops**; worst decision 0.59 ms |
@@ -85,7 +89,7 @@ The rules, checked on every move ([`safety_core.cpp`](safety_core.cpp), traced t
 ### 1. Without QNX (any Mac or Linux machine)
 
 ```sh
-make test          # 86 unit + property tests (ASan/UBSan)
+make test          # 91 unit + property tests (ASan/UBSan)
 make campaign      # 14 fault scenarios × 200 trials, simulated time
 make demo          # dashboard + simulator: open http://localhost:8080
 make mujoco-setup  # once: Python venv with MuJoCo
@@ -98,7 +102,7 @@ One-time setup (QNX SDP 8.0 in Docker, QEMU, the QNX image): see [qnx/README.md]
 
 ```sh
 make qnx-boot                 # terminal 1: boot QNX in QEMU (quit: Ctrl-A, X)
-make qnx-test                 # build with q++, copy to QNX, run the 86 tests on QNX
+make qnx-test                 # build with q++, copy to QNX, run the 91 tests on QNX
 make qnx-scenarios REPEATS=4  # all 14 fault scenarios through the real QNX processes
 make qnx-report               # results → build/qnx-report.html
 make qnx-live                 # terminal 2: monitor + gateway on QNX; this terminal
@@ -119,13 +123,16 @@ On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxs
 | **AI auto-scan with a bug**, wait ~20 s | **SAFE STOP: no-go zone** before it reaches the wound |
 | **Network lag** / **Crash the controller** | **SAFE STOP: watchdog timeout** |
 | **Hacked: rogue commands** | **SAFE STOP: acceleration** or **speed limit** |
-| **Stress the CPU (60 s)** while auto-scanning | Shaded band on the timing chart, no stop |
+| **Load at priority 5 (60 s)** while auto-scanning | Shaded band on the timing chart, no stop: the load is below both the controller and the monitor |
+| **Load at priority 55 (2 s)** (QNX only) | The controller starves: **CONTROLLER STARVED** for 2 s, then **SAFE STOP: watchdog timeout** with "QNX reacted … ms after the deadline". The monitor at priority 60 never starved |
+| **Real-time proof** card | Headline: QNX's reaction time after the last missed deadline. **Heartbeat budget**: longest gap between approved moves against the deadline, e.g. "worst 13.5 ms of 50 ms (27% used)" |
 | **Hand gestures (camera AI)** | Index fingertip steers (MediaPipe, runs locally in the browser) |
 | **Operator attention (eye tracking)** on, then look away | **HOLD: operator looking away** with a countdown; look back to continue, or after 3 s **SAFE STOP: operator inattentive** |
 | **Download attention log (CSV)** | Per-100 ms trace: head turn/tilt, eye closure, gaze, blink rate, PERCLOS, what the monitor decided |
 | **Two arms (both hands)** | Second arm on the right. Hand gestures: each hand steers its own arm. Mouse: hold Shift for the right arm. Dashed rings show the 5 cm keep-out distance |
 | **Two arms** + **AI auto-scan with a bug** | The right arm drifts toward the left one: **SAFE STOP: arm collision (right arm)**, both arms stop and lift |
-| **Operator reset** | Mac simulator: motion re-enabled. **On QNX: refused** (the browser isn't trusted to restart the arm); type `r` + Enter in the QNX operator console instead |
+| **Operator reset** (Mac) / **Request restart** (QNX) | Mac simulator: a 3 s countdown, then motion re-enabled. **On QNX** the browser can only *ask*: the operator console shows the request, and the operator confirms with `r` + Enter |
+| During a restart countdown | Big **3, 2, 1** over the workspace, the MuJoCo status lights flash amber, and **Cancel restart** (or `c` + Enter on the console) keeps the arms stopped |
 
 ## Repository map
 
@@ -156,6 +163,8 @@ The repository was created on 8 Nov 2026; the full history is in the commits.
 - **24 Nov**: operator attention monitoring (SR-11): webcam eye and head tracking in the browser; the QNX monitor stops the arm if the operator looks away for more than 3 s or the tracker goes silent; fatigue trace (blink rate, PERCLOS) logged to CSV.
 - **27 Nov**: security hardening: only the operator console can reset a stop (sender credentials checked with `ConnectClientInfo`, gateway runs unprivileged), origin and host checks against cross-site WebSocket hijacking and DNS rebinding, mandatory attention mode; [SECURITY.md](SECURITY.md).
 - **3 Dec**: two robot arms (SR-12): each with its own checks and watchdog, kept at least 5 cm apart by the QNX monitor, one stop for both; both-hands control and a mirrored second arm in MuJoCo; a clearer eye-tracking warning on the workspace.
+- **3 Dec (later)**: restart flow: the dashboard requests, the operator confirms on the QNX console, and a 3 s countdown (scheduled on the monitor's QNX timer, cancellable) warns everyone; more realistic MuJoCo robots, patient and operating room.
+- **3 Dec (evening)**: real-time evidence: QNX reaction time after a missed deadline (console, dashboard, report), a priority A/B test (load at 5 vs 55) that starves the controller but never the safety monitor, and a heartbeat budget bar.
 
 ## Security
 

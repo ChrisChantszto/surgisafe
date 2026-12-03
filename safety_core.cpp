@@ -141,10 +141,29 @@ StopReason SafetyCore::check(std::uint32_t cycle, Point p,
     return StopReason::None;
 }
 
+void SafetyCore::latch_late(StopReason reason, std::uint64_t now_ns) {
+    if (stopped()) return;
+    std::uint64_t deadline = 0;
+    switch (reason) {
+    case StopReason::WatchdogTimeout: deadline = deadline_ns_; break;
+    case StopReason::AttentionSensorSilent:
+        deadline = attention_report_ns_ + env_.attention_report_timeout_ns;
+        break;
+    case StopReason::OperatorInattentive:
+        deadline = attentive_since_ns_ + env_.attention_limit_ns;
+        break;
+    default: latch(reason); return;
+    }
+    latch(reason);
+    reaction_ns_ = now_ns >= deadline
+                       ? static_cast<std::int64_t>(now_ns - deadline)
+                       : 0;
+}
+
 Decision SafetyCore::on_request(std::uint32_t cycle, Point proposed,
                                 std::uint64_t now_ns) {
     if (!stopped()) {
-        latch(check(cycle, proposed, now_ns));
+        latch_late(check(cycle, proposed, now_ns), now_ns);
     }
     armed_ = true;
 
@@ -162,10 +181,10 @@ Decision SafetyCore::on_request(std::uint32_t cycle, Point proposed,
 
 void SafetyCore::on_tick(std::uint64_t now_ns) {
     if (deadline_missed(now_ns)) {
-        latch(StopReason::WatchdogTimeout);
+        latch_late(StopReason::WatchdogTimeout, now_ns);
     }
     const StopReason attention = attention_check(now_ns);
-    if (attention != StopReason::None) latch(attention);
+    if (attention != StopReason::None) latch_late(attention, now_ns);
 }
 
 StopReason SafetyCore::attention_check(std::uint64_t now_ns) const {
@@ -197,7 +216,7 @@ void SafetyCore::on_attention(bool enabled, bool attentive,
         // A late report does not excuse the silence before it.
         const StopReason before = attention_check(now_ns);
         if (before != StopReason::None) {
-            latch(before);
+            latch_late(before, now_ns);
             return;
         }
     }

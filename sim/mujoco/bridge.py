@@ -233,12 +233,18 @@ def control_step(robot, link):
         retract = stopped or not fresh or (arm.retracted and arm.over_tissue(ux, uy))
         arm.retracted = retract
         arm.command(ux, uy, retract)
-        if stopped or not fresh:
+        if stopped and st.get("reset_in_ms", 0) > 0:
+            # Restart countdown: flash amber so people near the robot
+            # know it is about to move again.
+            arm.set_lamp(AMBER if int(time.monotonic() * 4) % 2 else RED)
+        elif stopped or not fresh:
             arm.set_lamp(RED)
         elif a.get("holding"):
             arm.set_lamp(AMBER)
         else:
             arm.set_lamp(GREEN)
+    if stopped and st.get("reset_in_ms", 0) > 0:
+        return f"RESTARTING IN {(st['reset_in_ms'] + 999) // 1000} s"
     if stopped:
         who = st.get("cause_arm", -1)
         tag = f" ({'left' if who == 0 else 'right'} arm)" if len(states) > 1 and who in (0, 1) else ""
@@ -268,8 +274,8 @@ def main():
                                               show_right_ui=False)
         cx, cy = S.unit_to_world(4, 4)
         viewer.cam.lookat[:] = [cx, cy, 0.05]
-        viewer.cam.distance = 1.45
-        viewer.cam.azimuth = 120
+        viewer.cam.distance = 1.55
+        viewer.cam.azimuth = 62
         viewer.cam.elevation = -32
 
     # Ctrl-C or kill: leave the loop cleanly so the snapshot/viewer close run.
@@ -324,7 +330,7 @@ def main():
             cam = mujoco.MjvCamera()
             cx, cy = S.unit_to_world(4, 4)
             cam.lookat[:] = [cx, cy, 0.05]
-            cam.distance, cam.azimuth, cam.elevation = 1.45, 120, -35
+            cam.distance, cam.azimuth, cam.elevation = 1.55, 62, -30
             renderer.update_scene(robot.d, camera=cam)
             write_png(args.snapshot, renderer.render())
             print(f"[bridge] snapshot saved to {args.snapshot}", flush=True)

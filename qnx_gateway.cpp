@@ -70,6 +70,9 @@ struct MonitorView {
     bool attention_enabled = false;
     bool attentive = false;
     double inattentive_ms = 0.0;
+    std::uint32_t reset_in_ms = 0;
+    bool reset_requested = false;
+    int reaction_us = -1;
 };
 
 class MonitorLink {
@@ -131,6 +134,9 @@ private:
         v.attention_enabled = (st.attention & kAttentionEnabled) != 0;
         v.attentive = (st.attention & kAttentionAttentive) != 0;
         v.inattentive_ms = st.inattentive_ms;
+        v.reset_in_ms = st.reset_in_ms;
+        v.reset_requested = (st.flags & kFlagResetRequested) != 0;
+        v.reaction_us = st.reaction_us;
         if (v.stopped) v.velocity[0] = v.velocity[1] = Point{0, 0};
         return true;
     }
@@ -213,6 +219,8 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     std::uint64_t accepted = 0, stops = 0, last_accept_ns = 0;
+    // Per arm: when its last move was approved, for the heartbeat gap.
+    std::uint64_t prev_accept_ns[kMaxArms] = {0, 0};
     double last_silence_ms = 0.0;
     std::uint32_t last_cycle = 0;
     CpuStress stress;
@@ -236,22 +244,28 @@ int main(int argc, char** argv) {
                           arm_name(static_cast<std::size_t>(c)));
         }
         char text[200];
+        char reacted[64] = "";
+        if (view.reaction_us >= 0) {
+            std::snprintf(reacted, sizeof reacted,
+                          "; QNX reacted %.2f ms after the deadline",
+                          view.reaction_us / 1e3);
+        }
         if (view.reason == StopReason::WatchdogTimeout && last_accept_ns) {
             last_silence_ms = (at - last_accept_ns) / 1e6;
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: watchdog timeout%s "
-                          "(seen %.1f ms after the last approved move)",
-                          which, last_silence_ms);
+                          "(seen %.1f ms after the last approved move%s)",
+                          which, last_silence_ms, reacted);
         } else if (view.reason == StopReason::OperatorInattentive) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: operator looked "
-                          "away for more than %.1f s",
-                          env.attention_limit_ns / 1e9);
+                          "away for more than %.1f s%s",
+                          env.attention_limit_ns / 1e9, reacted);
         } else if (view.reason == StopReason::AttentionSensorSilent) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: attention sensor "
-                          "silent for more than %.0f ms",
-                          env.attention_report_timeout_ns / 1e6);
+                          "silent for more than %.0f ms%s",
+                          env.attention_report_timeout_ns / 1e6, reacted);
         } else if (view.reason == StopReason::ContactForce) {
             std::snprintf(text, sizeof text,
                           "SAFE_STOP by QNX safety_monitor: contact force "
@@ -311,15 +325,22 @@ int main(int argc, char** argv) {
             // The monitor refuses resets from the gateway (it is the
             // controller, and runs as an unprivileged user): only the
             // operator console on QNX can restart the arm.
-            if (view.stopped) {
+            if (view.stopped && !view.reset_requested && !view.reset_in_ms) {
                 if (monitor.simple(kResetRequest, view)) {
                     notify("info", "Reset accepted by QNX safety_monitor");
                 } else if (errno == EPERM) {
-                    notify("fault",
-                           "Reset refused by QNX safety_monitor: the "
-                           "dashboard is not trusted to restart the arm. "
-                           "Type r + Enter in the QNX operator console.");
+                    notify("info",
+                           "Restart requested. The dashboard can't restart "
+                           "the arms itself: the operator confirms on the "
+                           "QNX console (r + Enter), then a 3 s countdown "
+                           "runs.");
                 }
+            }
+        } else if (cmd == "reset_cancel") {
+            // Cancelling keeps the arms stopped, so the dashboard may.
+            if (view.reset_in_ms || view.reset_requested) {
+                monitor.simple(kResetCancel, view);
+                notify("info", "Restart cancelled: the arms stay stopped");
             }
         } else if (cmd == "freeze") {
             double ms = 20;
@@ -343,7 +364,23 @@ int main(int argc, char** argv) {
         } else if (cmd == "stress") {
             bool on = true;
             json_bool(msg, "on", on);
-            if (on && !stress.running()) {
+            double prio = CpuStress::kLowPriority;
+            json_number(msg, "prio", prio);
+            const bool above = prio == CpuStress::kAboveControllerPriority;
+            if (on && !stress.running() && above) {
+                // The A/B demo: load ABOVE this gateway (50) and below the
+                // safety monitor (60), for 2 s. Everything below priority
+                // 55 starves, this gateway and the network included, so it
+                // is announced first and ends by itself.
+                notify("fault",
+                       "CPU load at priority 55 for 2 s: above the controller "
+                       "(50), below the safety monitor (60). The controller "
+                       "will starve; QNX must still stop the arms on time.");
+                server.poll(0);  // Flush the message before starving.
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                server.poll(0);
+                stress.start(now_ns(), 2'000'000'000ULL, 55);
+            } else if (on && !stress.running()) {
                 const int n = stress.start(now_ns(), kStressDurationNs);
                 notify("info", "CPU stress ON: " + std::to_string(n) +
                                    " busy threads at priority " +
@@ -369,10 +406,11 @@ int main(int argc, char** argv) {
         if (next_release + 100 * period < now) next_release = now + period;
 
         const bool was = view.stopped;
-        if (stress.expire(now)) notify("info", "CPU stress OFF (60 s limit)");
+        if (stress.expire(now)) notify("info", "CPU load off (time limit reached)");
         const std::uint64_t t0 = now_ns();
         // One proposal per arm, each checked by the monitor.
         bool sent = false, link_ok = true;
+        double gap_ms = 0.0;
         for (std::size_t i = 0; i < arms && !view.stopped; ++i) {
             std::uint32_t cycle = 0;
             Point proposal{};
@@ -386,8 +424,13 @@ int main(int argc, char** argv) {
             if (!view.stopped) {
                 ++accepted;
                 last_accept_ns = now;
+                if (prev_accept_ns[i]) {
+                    gap_ms = std::max(gap_ms, (now - prev_accept_ns[i]) / 1e6);
+                }
+                prev_accept_ns[i] = now;
             }
         }
+        if (view.stopped) prev_accept_ns[0] = prev_accept_ns[1] = 0;
         if (!link_ok) break;
         if (!sent && !monitor.simple(kStatusQuery, view)) break;
         const double decide_us = (now_ns() - t0) / 1e3;
@@ -440,6 +483,11 @@ int main(int argc, char** argv) {
         t.attention_enabled = view.attention_enabled;
         t.attentive = view.attentive;
         t.inattentive_ms = view.inattentive_ms;
+        t.reset_in_ms = view.reset_in_ms;
+        t.reset_requested = view.reset_requested;
+        t.reaction_us = view.reaction_us;
+        t.gap_ms = gap_ms;
+        t.stress_priority = stress.priority();
         server.send_text(state_json(t));
     }
     name_close(coid);
