@@ -12,3 +12,7 @@
 .claude/
 __pycache__/
 .venv-mujoco/
+
+# Local hackathon submission drafts (kept locally, not tracked on GitHub)
+docs/SUBMISSION.md
+docs/VIDEO.md
