@@ -54,7 +54,7 @@ Mac                                        QNX 8.0 (QEMU, aarch64le)
 │ MuJoCo arm (physics)    │   :8088        │        │ MsgSend            ▲ MsgReply        │
 │  moves only to approved │◄── approved ───│        ▼                    │                │
 │  positions, sends force │    positions   │ safety_monitor   priority 60   (trusted)    │
-└─────────────────────────┘                │   checks 8 rules, owns the position,        │
+└─────────────────────────┘                │   checks 9 rules, owns the position,        │
                                            │   QNX timer pulse = watchdog                │
                                            │ CPU stress threads  priority 5              │
                                            └─────────────────────────────────────────────┘

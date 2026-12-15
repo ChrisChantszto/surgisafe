@@ -6,14 +6,16 @@ should sound like you.
 
 ---
 
-## Form answers
+## Page 1: General info
 
-**Project name:** SurgiSafe-RT
+- **Project name:** `SurgiSafe-RT`
+- **Elevator pitch:** `AI proposes, QNX decides: a QNX 8.0 safety monitor for an AI-guided remote ultrasound robot.`
 
-**Tagline:** AI proposes, QNX decides: a QNX 8.0 safety monitor for an
-AI-guided remote ultrasound robot.
+---
 
-**Category:** Robotics & Medical
+## Page 2: Project details
+
+### About the project (copy-paste into Devpost Markdown editor)
 
 ### Inspiration
 
@@ -42,7 +44,7 @@ rules before the arm may move:
 - the operator is watching the screen;
 - with two arms (one per hand), the arms stay at least 5 cm apart.
 
-The last rule uses webcam eye and head tracking. If the operator looks away,
+Operator attention (rule 8) uses webcam eye and head tracking. If the operator looks away,
 the arm holds. If they don't look back within 3 s, or the tracker stops
 reporting, QNX stops the arm. Blink rate and PERCLOS (share of time with
 eyes closed) are traced to a CSV for fatigue analysis, but never control the
@@ -138,26 +140,106 @@ approved, and reports the real contact force back to QNX.
 - Add a supervisor that restarts a crashed gateway without restarting the
   monitor.
 
-### Built with
+### Where reviewers can see QNX (included at the bottom of "About the project")
 
-QNX SDP 8.0, QNX OS 8.0, C++17, q++ (GCC 12.2), QEMU, Docker, MuJoCo,
-Python, JavaScript, MediaPipe, WebSocket, GitHub Actions.
+The QNX code is in `safety_monitor.cpp` (`name_attach`, `MsgReceive`, `MsgReply`, `ConnectClientInfo`, and the `timer_create` + `SIGEV_PULSE_INIT` watchdog in `WatchdogTimer`), `qnx_gateway.cpp` (`name_open`, `MsgSend` for every move), `operator_console.cpp` (operator-only reset), `cpu_stress.cpp` (`pthread_setschedparam` priority A/B test), and `controller.cpp` (fault scenarios). It is built with the QNX SDP 8.0 `q++` toolchain (`gcc_ntoaarch64le`, GCC 12.2) and runs on QNX OS 8.0 under QEMU (`make qnx-test`, `make qnx-scenarios`, `make qnx-live`). The README includes a "Where QNX is used" table mapping every QNX feature to its file, line, and visible output.
 
-### Where reviewers can see QNX (paste into the description)
+**Demo video timestamps** *(update these after final edit)*:
+- `0:20` — QNX 8.0 message passing (`MsgSend` / `MsgReply`) and live QNX terminal
+- `0:55` — Contact force > 5 N `SAFE_STOP` + operator console (`r` + Enter) restart countdown
+- `1:20` — Two-arm AI bug caught (`arm collision: SAFE_STOP`)
+- `1:35` — Controller crash caught by QNX timer pulse (`WATCHDOG TIMEOUT: SAFE_STOP`)
+- `1:50` — Operator attention hold & `operator inattentive` stop
+- `2:10` — Priority A/B test (priority 5 vs priority 55) & QNX reaction time
+- `2:35` — GitHub repo QNX evidence & test results
 
-> The QNX code is in `safety_monitor.cpp` (`name_attach`, `MsgReceive`,
-> `MsgReply`, and the `timer_create` + `SIGEV_PULSE_INIT` watchdog in
-> `WatchdogTimer`), `qnx_gateway.cpp` (`MsgSend` for every move) and
-> `controller.cpp` (fault scenarios). It's built with the QNX SDP 8.0 `q++`
-> toolchain for aarch64le and run on QNX OS 8.0 under QEMU (`make qnx-test`,
-> `make qnx-scenarios`, `make qnx-live`). The README has a table that maps
-> each QNX feature to the file, line and visible output. In the video, the
-> QNX terminal is on screen from 0:15 and prints the monitor's own
-> `SAFE_STOP` messages.
+### Built with (add as individual tags)
+
+`qnx-sdp-8.0`, `qnx-os-8.0`, `c++17`, `q++`, `qemu`, `docker`, `mujoco`, `python`, `javascript`, `mediapipe`, `websockets`, `github-actions`
+
+### "Try it out" links
+
+- `https://github.com/ChrisChantszto/surgisafe`
+
+### Image gallery (upload 3–5 PNGs)
+
+- `docs/images/dashboard-safe-stop.png` (already ready, 1600×1059)
+- `docs/images/mujoco-arm.png` (already ready, 640×480)
+- Screenshot of the live split-screen during Scene 8 (Priority 55 test showing `CONTROLLER STARVED` + QNX reaction time + QNX terminal `SAFE_STOP`)
+- Screenshot of `build/qnx-report.html` (open in Chrome and capture the QNX reaction-time chart)
+
+---
+
+## Page 3: Additional info (for judges and organizers)
+
+- **Submitter Type:** *(select Individual or Team)*
+- **Submitter Country of Residence:** *(select your country/territory)*
+- **Is your project new, or did it exist before November 2, 2026?** `New` *(first commit: November 8, 2026)*
+- **If it existed before, explain...:** `N/A`
+- **Category:** `Robotics & Medical`
+- **Public code repository URL:** `https://github.com/ChrisChantszto/surgisafe`
+- **Upstream project URL:** *(leave blank)*
+- **Pull request URL:** *(leave blank)*
+- **Link to your codelab:** *(leave blank unless submitting a separate codelab)*
+
+### Build and run instructions (paste into Additional info field)
+
+```text
+QNX version: QNX SDP 8.0 / QNX OS 8.0 (QNX Everywhere)
+Target: aarch64le on QEMU 11.1.3 virt board (cortex-a57, GICv2 software emulation), image built with mkqnximage
+Toolchain: q++ (GCC 12.2, variant gcc_ntoaarch64le) inside an Ubuntu 22.04 Docker container on macOS (Apple Silicon)
+
+On a Linux host with QNX SDP 8.0 installed:
+  source ~/qnx800/qnxsdp-env.sh
+  make qnx QNX_VARIANT=gcc_ntoaarch64le   # or gcc_ntox86_64
+  # Outputs build/qnx/{safety_monitor,qnx_gateway,operator_console,controller,safety_core_test}
+
+From macOS using the repo's Docker + QEMU helpers (one-time setup in qnx/README.md):
+  make qnx-boot                  # Terminal 1: boot QNX 8.0 in QEMU (port-forwards 2222->22, 8088->8080)
+  make qnx-test                  # Cross-compile with q++, deploy, run 91 tests on QNX
+  make qnx-scenarios REPEATS=4   # Run all 14 fault scenarios on QNX
+  make qnx-live                  # Terminal 2: launch safety_monitor (prio 60), qnx_gateway (prio 50, uid qnxuser), and operator_console on QNX
+  make mujoco PORT=8088          # Terminal 3: launch 3D MuJoCo dual-arm physics viewer
+  # Open http://localhost:8088 in Chrome (use r + Enter in Terminal 2 to confirm restarts)
+
+Without QNX (host-only unit tests & simulator):
+  make test && make campaign && make demo
+```
+
+### Explain how your project meets the main technology requirement (paste into Additional info field)
+
+```text
+SurgiSafe-RT runs its live safety monitor, untrusted motion gateway, operator reset console, fault-injection controller, and 91 unit/property tests natively on QNX OS 8.0 (aarch64le under QEMU), cross-compiled with the QNX SDP 8.0 q++ toolchain (GCC 12.2, -Vgcc_ntoaarch64le) from QNX Everywhere and packaged into a QEMU target image via mkqnximage.
+
+QNX technologies used and where reviewers can verify them:
+1. QNX Neutrino IPC (name_attach, name_open, MsgReceive, MsgSend, MsgReply):
+   - safety_monitor.cpp (lines 189, 272, 301, 391, 432) registers the safety service and blocks in MsgReceive, approving or rejecting every 10 ms motion step via MsgReply.
+   - qnx_gateway.cpp (lines 86, 122, 184), operator_console.cpp (lines 37, 76, 93), and controller.cpp (lines 79, 133) connect with name_open and send synchronous MsgSend requests.
+2. QNX Real-Time Timer & Pulse Watchdog (timer_create, SIGEV_PULSE_INIT, TIMER_ABSTIME):
+   - safety_monitor.cpp (WatchdogTimer, lines 105-119) arms an absolute-deadline monotonic timer delivering a high-priority pulse directly to the monitor's channel. If the controller crashes or stalls, QNX delivers the pulse and prints "WATCHDOG TIMEOUT: SAFE_STOP, reacted ... ms after the deadline" (shown at ~1:35 and ~2:10 in the demo video).
+3. QNX Real-Time Priority Scheduling (on -p, pthread_setschedparam SCHED_RR):
+   - Makefile (qnx-live target) launches safety_monitor at priority 60 and qnx_gateway at priority 50.
+   - cpu_stress.cpp (line 17) spawns SCHED_RR load threads at priority 5 (below both) or priority 55 (between gateway and monitor). In the demo (~2:10), priority-55 load starves the controller completely while QNX still schedules safety_monitor at priority 60 to latch SAFE_STOP within milliseconds of the deadline.
+4. QNX Process Isolation & Kernel Client Credentials (ConnectClientInfo, on -u):
+   - qnx_gateway runs unprivileged as qnxuser (on -u qnxuser -p 50), while safety_monitor verifies each reset sender's kernel euid via ConnectClientInfo (safety_monitor.cpp line 84). A compromised AI/web UI can request a reset but only operator_console (root) can confirm it with a QNX-timer-backed 3 s countdown (shown at ~1:05 in the demo).
+5. QNX SDP 8.0 Toolchain & On-Target Verification:
+   - Makefile builds all 5 QNX binaries with q++; make qnx-test passes 91/91 tests on QNX, make qnx-scenarios passes 112/112 fault runs, and make qnx-report generates build/qnx-report.html from QNX-captured measurements.
+```
+
+### Survey & eligibility questions
+
+- **How likely are you to use QNX again?** *(your choice — e.g. Very likely)*
+- **How much did this hackathon help you develop new skills or knowledge?** *(your choice — e.g. Significantly)*
+- **Which AI tools have you leveraged while working on this project?** *(answer honestly — e.g. list the AI assistants you used such as Claude / Gemini / Antigravity, plus note MediaPipe in-browser hand/face tracking)*
+- **Check all 3 eligibility checkboxes.**
 
 ---
 
 ## Video script (about 2:50, must be under 3:00)
+
+The full recording guide, with setup, screen layout and an updated
+two-arm script, is in [VIDEO.md](VIDEO.md). The outline below is the
+short version.
 
 ### Before you record
 
@@ -188,7 +270,7 @@ stall), click Operator reset and record that scene again.
 | Time | Do this | Say this |
 |---|---|---|
 | 0:00–0:15 | **AI auto-scan** running, arm moving | "This robot arm is scanning a patient with ultrasound. The person steering it is in another city, or it's an AI. Either one can be wrong. So who decides if a move is safe? In SurgiSafe-RT, QNX does." |
-| 0:15–0:35 | Point the cursor at the header, then the QNX terminal | "Every 10 milliseconds, the controller asks a small QNX 8.0 process, the safety monitor, for permission, using QNX message passing. It checks eight rules and answers *yes* or *stop*. It runs at a higher priority than anything else, and nothing moves without its reply." |
+| 0:15–0:35 | Point the cursor at the header, then the QNX terminal | "Every 10 milliseconds, the controller asks a small QNX 8.0 process, the safety monitor, for permission, using QNX message passing. It checks nine rules and answers *yes* or *stop*. It runs at a higher priority than anything else, and nothing moves without its reply." |
 | 0:35–0:50 | **Hand gestures (camera AI)**, steer with your finger (fall back to the mouse if tracking is shaky) | "A remote sonographer steers with hand gestures, tracked by the webcam right in the browser. The arm follows, within the limits." |
 | 0:50–1:10 | Steer into the pink scan site, watch the force bar, stop, probe lifts; point at the QNX terminal line; click **Request restart** in the browser, then type `r` + Enter in the QNX terminal; the 3-2-1 countdown runs | "The probe may touch the skin, but if it presses harder than five newtons, QNX stops it. The probe lifts, and stays stopped. The dashboard can only ask for a restart: the operator confirms at the console, and a countdown warns everyone before the arms move." |
 | 1:10–1:25 | **AI auto-scan with a bug** (cut the ~20 s drift down to 5 s in the edit) | "Now an AI scan with a bug drifts toward a fresh surgical wound. QNX refuses the move before the probe gets there." |

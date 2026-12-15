@@ -285,6 +285,22 @@ int main(int argc, char** argv) {
         }
         notify("stop", text);
     };
+    // Called whenever any reply shows the monitor has come back from a stop
+    // (including force/attention/reset messages handled during server.poll()).
+    // Without this, a force or attention reply arriving right as the countdown
+    // ends flips view.stopped to false before the main loop sees it, leaving
+    // ctls[i] with a stale cycle counter and causing an immediate invalid
+    // sequence SAFE_STOP on the next move.
+    auto check_reset = [&](bool was_stopped) {
+        if (!was_stopped || view.stopped) return;
+        for (std::size_t i = 0; i < arms; ++i) {
+            ctls[i].reset(view.position[i]);
+        }
+        last_accept_ns = 0;
+        prev_accept_ns[0] = prev_accept_ns[1] = 0;
+        notify("info", "Operator reset on the QNX console: motion "
+                       "re-enabled");
+    };
 
     server.on_open = [&] {
         server.send_text(envelope_json(env, period, "qnx", arms, starts));
@@ -304,6 +320,7 @@ int main(int argc, char** argv) {
             if (json_number(msg, "n", n)) {
                 const bool was = view.stopped;
                 monitor.force(arm_of(msg), n, view);
+                check_reset(was);
                 check_stop(was, now);
             }
         } else if (cmd == "attention") {
@@ -313,6 +330,7 @@ int main(int argc, char** argv) {
                 const bool was = view.stopped;
                 const bool was_on = view.attention_enabled;
                 monitor.attention(enabled, attentive, view);
+                check_reset(was);
                 if (was_on != view.attention_enabled && !view.stopped) {
                     notify("info", view.attention_enabled
                                        ? "Operator attention monitoring ON "
@@ -326,7 +344,9 @@ int main(int argc, char** argv) {
             // controller, and runs as an unprivileged user): only the
             // operator console on QNX can restart the arm.
             if (view.stopped && !view.reset_requested && !view.reset_in_ms) {
+                const bool was = view.stopped;
                 if (monitor.simple(kResetRequest, view)) {
+                    check_reset(was);
                     notify("info", "Reset accepted by QNX safety_monitor");
                 } else if (errno == EPERM) {
                     notify("info",
@@ -339,7 +359,9 @@ int main(int argc, char** argv) {
         } else if (cmd == "reset_cancel") {
             // Cancelling keeps the arms stopped, so the dashboard may.
             if (view.reset_in_ms || view.reset_requested) {
+                const bool was = view.stopped;
                 monitor.simple(kResetCancel, view);
+                check_reset(was);
                 notify("info", "Restart cancelled: the arms stay stopped");
             }
         } else if (cmd == "freeze") {
@@ -435,16 +457,7 @@ int main(int argc, char** argv) {
         if (!sent && !monitor.simple(kStatusQuery, view)) break;
         const double decide_us = (now_ns() - t0) / 1e3;
         check_stop(was, now);
-        if (was && !view.stopped) {
-            // The operator reset the monitor (from the operator console):
-            // restart the controllers where the arms are, at rest.
-            for (std::size_t i = 0; i < arms; ++i) {
-                ctls[i].reset(view.position[i]);
-            }
-            last_accept_ns = 0;
-            notify("info", "Operator reset on the QNX console: motion "
-                           "re-enabled");
-        }
+        check_reset(was);
 
         Telemetry t;
         t.cycle = last_cycle;
