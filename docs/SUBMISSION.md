@@ -106,9 +106,8 @@ approved, and reports the real contact force back to QNX.
 
 ### Accomplishments that we're proud of
 
-- 91/91 tests and 112/112 fault-scenario runs pass on QNX 8.0.
-- QNX reacts to a missed deadline in a median of 2.94 ms (worst 6.71 ms,
-  18 watchdog stops, under QEMU emulation), measured by the monitor itself.
+- 91/91 unit/property tests and 112/112 fault-scenario runs pass on QNX 8.0.
+- SurgiSafe-RT's `safety_monitor` reacts to a missed deadline in a median of 2.94 ms (worst 6.71 ms, 18 watchdog stops, application-level measurement under QEMU emulation). *(All figures measure our own application's execution on QNX 8.0, not a benchmark of QNX OS itself, with no OS comparisons.)*
 - Priority A/B test: a load at priority 55 starves the controller for 2 s,
   yet the safety monitor at 60 still stops the arms within a few ms of the
   deadline.
@@ -144,14 +143,14 @@ approved, and reports the real contact force back to QNX.
 
 The QNX code is in `safety_monitor.cpp` (`name_attach`, `MsgReceive`, `MsgReply`, `ConnectClientInfo`, and the `timer_create` + `SIGEV_PULSE_INIT` watchdog in `WatchdogTimer`), `qnx_gateway.cpp` (`name_open`, `MsgSend` for every move), `operator_console.cpp` (operator-only reset), `cpu_stress.cpp` (`pthread_setschedparam` priority A/B test), and `controller.cpp` (fault scenarios). It is built with the QNX SDP 8.0 `q++` toolchain (`gcc_ntoaarch64le`, GCC 12.2) and runs on QNX OS 8.0 under QEMU (`make qnx-test`, `make qnx-scenarios`, `make qnx-live`). The README includes a "Where QNX is used" table mapping every QNX feature to its file, line, and visible output.
 
-**Demo video timestamps** *(update these after final edit)*:
-- `0:20` — QNX 8.0 message passing (`MsgSend` / `MsgReply`) and live QNX terminal
-- `0:55` — Contact force > 5 N `SAFE_STOP` + operator console (`r` + Enter) restart countdown
-- `1:20` — Two-arm AI bug caught (`arm collision: SAFE_STOP`)
-- `1:35` — Controller crash caught by QNX timer pulse (`WATCHDOG TIMEOUT: SAFE_STOP`)
-- `1:50` — Operator attention hold & `operator inattentive` stop
-- `2:10` — Priority A/B test (priority 5 vs priority 55) & QNX reaction time
-- `2:35` — GitHub repo QNX evidence & test results
+**Demo video timestamps:**
+- `0:15` — QNX 8.0 message passing (`MsgSend` / `MsgReply`), live QNX terminal, and approved moves
+- `0:40` — Contact force > 5 N `SAFE_STOP` + operator console (`r` + Enter) 3-second restart countdown
+- `0:57` — Two-arm AI bug caught (`arm collision: SAFE_STOP`)
+- `1:10` — Controller crash caught by QNX timer pulse (`WATCHDOG TIMEOUT: SAFE_STOP`)
+- `1:21` — Operator attention hold & `operator inattentive` stop
+- `1:35` — Priority A/B test (priority 5 vs priority 55) & QNX reaction time (2.80 ms after deadline)
+- `2:00` — GitHub repo QNX evidence & test results
 
 ### Built with (add as individual tags)
 
@@ -165,8 +164,8 @@ The QNX code is in `safety_monitor.cpp` (`name_attach`, `MsgReceive`, `MsgReply`
 
 - `docs/images/dashboard-safe-stop.png` (already ready, 1600×1059)
 - `docs/images/mujoco-arm.png` (already ready, 640×480)
-- Screenshot of the live split-screen during Scene 8 (Priority 55 test showing `CONTROLLER STARVED` + QNX reaction time + QNX terminal `SAFE_STOP`)
-- Screenshot of `build/qnx-report.html` (open in Chrome and capture the QNX reaction-time chart)
+- `build/gallery-priority55-stop.jpg` (ready to upload: Priority 55 watchdog `SAFE_STOP` + 2.80 ms QNX reaction time + live QNX terminal)
+- `build/gallery-restart-countdown.jpg` (ready to upload: operator-confirmed 3-second restart countdown + amber warning lamps in MuJoCo)
 
 ---
 
@@ -189,10 +188,16 @@ QNX version: QNX SDP 8.0 / QNX OS 8.0 (QNX Everywhere)
 Target: aarch64le on QEMU 11.1.3 virt board (cortex-a57, GICv2 software emulation), image built with mkqnximage
 Toolchain: q++ (GCC 12.2, variant gcc_ntoaarch64le) inside an Ubuntu 22.04 Docker container on macOS (Apple Silicon)
 
-On a Linux host with QNX SDP 8.0 installed:
+On a Linux host with QNX SDP 8.0 installed (any aarch64le or x86_64 QNX 8.0 target / Raspberry Pi / QEMU):
   source ~/qnx800/qnxsdp-env.sh
   make qnx QNX_VARIANT=gcc_ntoaarch64le   # or gcc_ntox86_64
   # Outputs build/qnx/{safety_monitor,qnx_gateway,operator_console,controller,safety_core_test}
+  # Copy build/qnx/*, qnx/vm/scenarios_on_target.sh, and dashboard/ to /data/surgisafe on the QNX target, then:
+  ./safety_core_test                                                # 91/91 tests on QNX
+  ./scenarios_on_target.sh 3 qemu                                   # 14 fault scenarios (use "hardware" on RPi)
+  on -p 60 ./safety_monitor --profile qemu --arms 2 &
+  on -u qnxuser -p 50 ./qnx_gateway --profile qemu --dir dashboard &
+  ./operator_console                                                # open http://<target-ip>:8080; r + Enter resets
 
 From macOS using the repo's Docker + QEMU helpers (one-time setup in qnx/README.md):
   make qnx-boot                  # Terminal 1: boot QNX 8.0 in QEMU (port-forwards 2222->22, 8088->8080)
@@ -216,12 +221,12 @@ QNX technologies used and where reviewers can verify them:
    - safety_monitor.cpp (lines 189, 272, 301, 391, 432) registers the safety service and blocks in MsgReceive, approving or rejecting every 10 ms motion step via MsgReply.
    - qnx_gateway.cpp (lines 86, 122, 184), operator_console.cpp (lines 37, 76, 93), and controller.cpp (lines 79, 133) connect with name_open and send synchronous MsgSend requests.
 2. QNX Real-Time Timer & Pulse Watchdog (timer_create, SIGEV_PULSE_INIT, TIMER_ABSTIME):
-   - safety_monitor.cpp (WatchdogTimer, lines 105-119) arms an absolute-deadline monotonic timer delivering a high-priority pulse directly to the monitor's channel. If the controller crashes or stalls, QNX delivers the pulse and prints "WATCHDOG TIMEOUT: SAFE_STOP, reacted ... ms after the deadline" (shown at ~1:35 and ~2:10 in the demo video).
+   - safety_monitor.cpp (WatchdogTimer, lines 105-119) arms an absolute-deadline monotonic timer delivering a high-priority pulse directly to the monitor's channel. If the controller crashes or stalls, QNX delivers the pulse and prints "WATCHDOG TIMEOUT: SAFE_STOP, reacted ... ms after the deadline" (shown at 1:10 and 1:35 in the demo video).
 3. QNX Real-Time Priority Scheduling (on -p, pthread_setschedparam SCHED_RR):
    - Makefile (qnx-live target) launches safety_monitor at priority 60 and qnx_gateway at priority 50.
-   - cpu_stress.cpp (line 17) spawns SCHED_RR load threads at priority 5 (below both) or priority 55 (between gateway and monitor). In the demo (~2:10), priority-55 load starves the controller completely while QNX still schedules safety_monitor at priority 60 to latch SAFE_STOP within milliseconds of the deadline.
+   - cpu_stress.cpp (line 17) spawns SCHED_RR load threads at priority 5 (below both) or priority 55 (between gateway and monitor). In the demo (1:35), priority-55 load starves the controller completely while QNX still schedules safety_monitor at priority 60 to latch SAFE_STOP 2.80 ms after the deadline.
 4. QNX Process Isolation & Kernel Client Credentials (ConnectClientInfo, on -u):
-   - qnx_gateway runs unprivileged as qnxuser (on -u qnxuser -p 50), while safety_monitor verifies each reset sender's kernel euid via ConnectClientInfo (safety_monitor.cpp line 84). A compromised AI/web UI can request a reset but only operator_console (root) can confirm it with a QNX-timer-backed 3 s countdown (shown at ~1:05 in the demo).
+   - qnx_gateway runs unprivileged as qnxuser (on -u qnxuser -p 50), while safety_monitor verifies each reset sender's kernel euid via ConnectClientInfo (safety_monitor.cpp line 84). A compromised AI/web UI can request a reset but only operator_console (root) can confirm it with a QNX-timer-backed 3 s countdown (shown at 0:48 in the demo).
 5. QNX SDP 8.0 Toolchain & On-Target Verification:
    - Makefile builds all 5 QNX binaries with q++; make qnx-test passes 91/91 tests on QNX, make qnx-scenarios passes 112/112 fault runs, and make qnx-report generates build/qnx-report.html from QNX-captured measurements.
 ```

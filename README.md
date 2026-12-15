@@ -32,11 +32,11 @@ Everything below runs on **QNX OS 8.0 (aarch64le) under QEMU**, built with the *
 | Fault-injection controller for 14 scenarios | `name_open`, `MsgSend` | [`controller.cpp`](controller.cpp) | `make qnx-scenarios`: one `RESULT,…` line per run |
 | Unit and property tests, run on the QNX target | same code, built with `q++` | [`tests/`](tests) | `make qnx-test`: `91 tests, 0 failed` on QNX |
 
-Results measured on QNX (details in [qnx/README.md](qnx/README.md)):
+Results measured for **SurgiSafe-RT's own application** (`safety_monitor` and `qnx_gateway`) on QNX 8.0 under QEMU (details in [qnx/README.md](qnx/README.md)). *Note: All timings and counts evaluate SurgiSafe-RT's own application logic under software emulation—not a performance evaluation or benchmark of QNX OS/middleware, and no comparisons with other operating systems are made.*
 
-| Test on QNX 8.0 (QEMU) | Result |
+| Application test on QNX 8.0 (QEMU) | Result |
 |---|---|
-| **QNX reaction to a missed deadline** | **median 2.94 ms, worst 6.71 ms** after the deadline, over 18 watchdog stops (QEMU emulation) |
+| **SurgiSafe-RT `safety_monitor` reaction to a missed deadline** | **median 2.94 ms, worst 6.71 ms** after the deadline, over 18 watchdog stops (application-level measurement under QEMU emulation) |
 | **Priority A/B: load at 5 vs 55** | Priority 5 for 60 s: 0 stops. Priority 55 for 2 s: the controller starves (2 s with no data), the monitor at 60 still stops the arms, 1.4–3.1 ms after the deadline |
 | Unit and property tests | 91 / 91 pass |
 | 14 fault scenarios × 8 repeats | 112 / 112 pass (latest run: 42 / 42) |
@@ -111,7 +111,30 @@ make qnx-live ATTENTION=1     # same, with operator attention made mandatory
 make mujoco PORT=8088         # terminal 3: 3D arm; open http://localhost:8088
 ```
 
-On a Linux host with the SDP installed, the build alone is `source ~/qnx800/qnxsdp-env.sh && make qnx QNX_VARIANT=gcc_ntoaarch64le` (or `gcc_ntox86_64`); binaries go to `build/qnx/`.
+### 3. Direct build & test on any QNX 8.0 target (Linux host, Raspberry Pi, or x86_64/aarch64 QEMU)
+
+If you already have QNX SDP 8.0 installed on Linux and a running QNX 8.0 target (hardware or QEMU), you don't need Docker or the macOS scripts:
+
+```sh
+# 1. Build all 5 QNX binaries on your host:
+source ~/qnx800/qnxsdp-env.sh
+make qnx QNX_VARIANT=gcc_ntoaarch64le   # or gcc_ntox86_64
+
+# 2. Copy build/qnx/*, qnx/vm/scenarios_on_target.sh, and dashboard/ to the target (e.g. /data/surgisafe):
+scp build/qnx/* qnx/vm/scenarios_on_target.sh root@<target-ip>:/data/surgisafe/
+scp -r dashboard root@<target-ip>:/data/surgisafe/
+
+# 3. Run the test suite & fault scenarios on QNX:
+ssh root@<target-ip> '/data/surgisafe/safety_core_test'                  # 91/91 unit + property tests
+ssh root@<target-ip> '/data/surgisafe/scenarios_on_target.sh 3 qemu'     # 14 fault scenarios (use "hardware" on RPi)
+
+# 4. Run the live demo on QNX (use --profile hardware on real hardware, --profile qemu in QEMU):
+ssh -t root@<target-ip> 'cd /data/surgisafe && \
+  (on -p 60 ./safety_monitor --profile qemu --arms 2 &) && sleep 1 && \
+  (on -u qnxuser -p 50 ./qnx_gateway --profile qemu --dir dashboard &) && sleep 1 && \
+  ./operator_console'
+# Open http://<target-ip>:8080 in a browser (type r + Enter in the console above to confirm restarts)
+```
 
 ### What to try in the dashboard
 
